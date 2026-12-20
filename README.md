@@ -28,6 +28,14 @@
 
 Midnight Ghost Studio runs every restaurant from one panel: reports, tasks, all accounts, roles & access, clients (plan, status, export), support tickets, announcements shown inside every restaurant, moderation flags (new sign-ups, high refunds, idle, overdue), finance, billing, activity log, integrations and system health. Super admins are listed only in the server's `SUPERADMINS` secret; a suspended restaurant is locked out, super admins never are.
 
+**All accounts.** Create an account for any person in any restaurant (or open a new restaurant with its owner in the same step), pick the role (owner, manager or cashier), and optionally send a welcome email in English, French or Georgian. Rename, change role, move to another restaurant, turn off, sign out everywhere or delete. The last active owner of a restaurant with staff or sales cannot be removed, and studio admin accounts are protected. Every change goes to the activity log.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /admin/user` | Create an account in an existing restaurant (`org`) or a new one (`newOrg`), optional `invite` email |
+| `PATCH /admin/user/:id` | Rename, change role, move restaurant, activate / deactivate, sign out |
+| `DELETE /admin/user/:id` | Delete an account (sessions too); sales and records stay with the restaurant |
+
 ## Integrations
 
 - **Webhooks** per restaurant: Slack and Discord get a readable message, any other https URL gets JSON signed with HMAC-SHA256 (`X-Ghostdesk-Signature`). Events: new order, refund, low stock, support reply.

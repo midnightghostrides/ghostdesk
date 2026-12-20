@@ -553,14 +553,75 @@ H["POST /admin/ticket"] = async (req, env, body, url, [id]) => {
   await alog(env, u, "ticket", `${tk.orgName} · ${tk.subject} · ${tk.status}`);
   return { ticket: { id, ...tk } };
 };
+// super admin: accounts across all restaurants (create, edit, move, delete)
+const userMail = (lang, name, org, by) => {
+  const m = {
+    en: { s: `You have a Ghostdesk account at ${org}`, h: `Hello ${name},`, b: `${by} added you to <b>${org}</b> on Ghostdesk. To sign in, open the link below and enter this email address. We will send you a one-time code; no password is needed.`, o: "Open Ghostdesk" },
+    fr: { s: `Votre compte Ghostdesk chez ${org}`, h: `Bonjour ${name},`, b: `${by} vous a ajouté à <b>${org}</b> sur Ghostdesk. Pour vous connecter, ouvrez le lien ci-dessous et saisissez cette adresse e-mail. Vous recevrez un code à usage unique ; aucun mot de passe n'est nécessaire.`, o: "Ouvrir Ghostdesk" },
+    ka: { s: `თქვენ გაქვთ Ghostdesk ანგარიში: ${org}`, h: `გამარჯობა, ${name}!`, b: `${by}-მა დაგამატათ <b>${org}</b>-ში Ghostdesk-ზე. შესასვლელად გახსენით ბმული და შეიყვანეთ ეს ელფოსტა. მოგივათ ერთჯერადი კოდი, პაროლი არ გჭირდებათ.`, o: "Ghostdesk-ის გახსნა" } }[lang] || null;
+  const x = m || { s: "", h: "", b: "", o: "" }, e = v => String(v).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const body = x.b.replace(org, e(org)).replace(by, e(by));
+  return { subject: x.s, text: `${x.h}\n\n${body.replace(/<[^>]+>/g, "")}\n\nhttps://panel.midnightghost.shop/`,
+    html: `<div style="font:15px/1.55 'Segoe UI',Arial,sans-serif;color:#1d1b2e;max-width:520px"><p>${e(x.h)}</p><p>${body}</p><p><a href="https://panel.midnightghost.shop/" style="display:inline-block;background:#5b4ce0;color:#fff;text-decoration:none;font-weight:600;padding:11px 18px;border-radius:10px">${x.o}</a></p><p style="color:#77748f;font-size:12px">Ghostdesk · Midnight Ghost Studio</p></div>` };
+};
+async function lastOwner(env, id, org) {
+  const r = await env.DB.prepare("SELECT count(*) AS n FROM users WHERE org = ? AND role = 'owner' AND active = 1 AND id != ?").bind(org, id).first();
+  return !r.n;
+}
+H["POST /admin/user"] = async (req, env, body) => {
+  const u = await sup(req, env), now = Date.now();
+  const email = str(body.email, 160).toLowerCase().trim(), name = str(body.name, 80).trim(), role = ROLES.includes(body.role) ? body.role : "cashier";
+  if (!emailOk(email) || !name) fail(400, "fields");
+  if (await env.DB.prepare("SELECT 1 FROM users WHERE email = ?").bind(email).first()) fail(409, "email_taken");
+  let org = null, st = [];
+  if (body.newOrg && typeof body.newOrg === "object") {
+    const n = str(body.newOrg.name, 80).trim(); if (!n) fail(400, "fields");
+    const cur = ["EUR", "USD", "GEL"].includes(body.newOrg.cur) ? body.newOrg.cur : "EUR", vat = num(body.newOrg.vat, 0, 40) ?? (cur === "GEL" ? 18 : 10);
+    org = { id: "o" + rid(8), name: n }; const cfg = { name: n, cur, vat, target: 33, lang: ["en", "fr", "ka"].includes(body.lang) ? body.lang : "en" };
+    st.push(env.DB.prepare("INSERT INTO orgs(id,name,cfg,counter,updated,created) VALUES(?,?,?,1001,?,?)").bind(org.id, n, JSON.stringify(cfg), now, now));
+  } else {
+    if (!idOk(body.org) || body.org === SYS) fail(400, "org");
+    org = await env.DB.prepare("SELECT id,name FROM orgs WHERE id = ?").bind(body.org).first(); if (!org) fail(404, "org");
+    const n = await env.DB.prepare("SELECT count(*) AS n FROM users WHERE org = ?").bind(org.id).first(); if (n.n >= 50) fail(400, "limit");
+  }
+  const id = "u" + rid(8);
+  st.push(env.DB.prepare("INSERT INTO users(id,org,email,name,role,hash,salt,created) VALUES(?,?,?,?,?,'','',?)").bind(id, org.id, email, name, role, now));
+  await env.DB.batch(st);
+  await alog(env, u, "user", `${name} <${email}> · ${role} · ${org.name} · created${body.newOrg ? " (new restaurant)" : ""}`);
+  let mailed = false;
+  if (body.invite) { try { mailed = !!(await sendMail(env, email, userMail(["en", "fr", "ka"].includes(body.lang) ? body.lang : "en", name, org.name, "Midnight Ghost Studio"))); } catch (_) {} }
+  return { user: { id, org: org.id, email, name, role, active: 1, created: now }, org: body.newOrg ? org : null, mailed };
+};
 H["PATCH /admin/user"] = async (req, env, body, url, [id]) => {
-  const u = await sup(req, env); if (id === u.id) fail(400, "self");
-  const t = await env.DB.prepare("SELECT name,email FROM users WHERE id = ?").bind(id).first(); if (!t) fail(404, "user");
-  const st = [];
-  if (body.active === 0 || body.active === 1) st.push(env.DB.prepare("UPDATE users SET active = ? WHERE id = ?").bind(body.active, id));
-  if (body.active === 0 || body.logout) st.push(env.DB.prepare("DELETE FROM sessions WHERE uid = ?").bind(id));
+  const u = await sup(req, env);
+  const t = await env.DB.prepare("SELECT id,org,name,email,role,active FROM users WHERE id = ?").bind(id).first(); if (!t) fail(404, "user");
+  const self = id === u.id, prot = isSuper(env, t), st = [], ch = [];
+  const name = body.name !== undefined ? str(body.name, 80).trim() : null;
+  if (name !== null && name && name !== t.name) { st.push(env.DB.prepare("UPDATE users SET name = ? WHERE id = ?").bind(name, id)); ch.push("name"); }
+  const role = ROLES.includes(body.role) && body.role !== t.role ? body.role : null;
+  const org = body.org !== undefined && body.org !== t.org ? body.org : null;
+  if ((role || org || body.active === 0) && (self || prot)) fail(400, "protected");
+  if (org) { if (!idOk(org) || org === SYS || !(await env.DB.prepare("SELECT 1 FROM orgs WHERE id = ?").bind(org).first())) fail(404, "org"); }
+  if ((org || (role && t.role === "owner") || body.active === 0) && t.role === "owner" && t.active && await lastOwner(env, id, t.org)) fail(400, "last_owner");
+  if (org) { st.push(env.DB.prepare("UPDATE users SET org = ? WHERE id = ?").bind(org, id), env.DB.prepare("DELETE FROM sessions WHERE uid = ?").bind(id)); ch.push("moved"); }
+  if (role) { st.push(env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(role, id)); ch.push(role); }
+  if (body.active === 0 || body.active === 1) { st.push(env.DB.prepare("UPDATE users SET active = ? WHERE id = ?").bind(body.active, id)); ch.push(body.active ? "activated" : "deactivated"); }
+  if (body.active === 0 || body.logout) { if (!self) st.push(env.DB.prepare("DELETE FROM sessions WHERE uid = ?").bind(id)); ch.push("signed out"); }
   if (st.length) await env.DB.batch(st);
-  await alog(env, u, "user", `${t.name} <${t.email}> ·${body.active === 0 ? " deactivated" : body.active === 1 ? " activated" : ""}${body.logout ? " signed out" : ""}`);
+  await alog(env, u, "user", `${t.name} <${t.email}> · ${ch.join(", ") || "no change"}`);
+  return { ok: true };
+};
+H["DELETE /admin/user"] = async (req, env, body, url, [id]) => {
+  const u = await sup(req, env); if (id === u.id) fail(400, "protected");
+  const t = await env.DB.prepare("SELECT id,org,name,email,role,active FROM users WHERE id = ?").bind(id).first(); if (!t) fail(404, "user");
+  if (isSuper(env, t)) fail(400, "protected");
+  if (t.role === "owner" && t.active && await lastOwner(env, id, t.org)) {
+    const others = await env.DB.prepare("SELECT count(*) AS n FROM users WHERE org = ? AND id != ?").bind(t.org, id).first();
+    const orders = await env.DB.prepare("SELECT count(*) AS n FROM orders WHERE org = ?").bind(t.org).first();
+    if (others.n || orders.n) fail(400, "last_owner");
+  }
+  await env.DB.batch([env.DB.prepare("DELETE FROM sessions WHERE uid = ?").bind(id), env.DB.prepare("DELETE FROM users WHERE id = ?").bind(id)]);
+  await alog(env, u, "user", `${t.name} <${t.email}> · deleted`);
   return { ok: true };
 };
 H["GET /admin/export"] = async (req, env, body, url, [org]) => {
@@ -575,7 +636,7 @@ H["GET /admin/export"] = async (req, env, body, url, [org]) => {
 };
 
 /* ---------- health + client error reports ---------- */
-H["GET /health"] = async (req, env) => { const t = Date.now(); await env.DB.prepare("SELECT 1").first(); return { ok: true, db_ms: Date.now() - t, version: "v5" }; };
+H["GET /health"] = async (req, env) => { const t = Date.now(); await env.DB.prepare("SELECT 1").first(); return { ok: true, db_ms: Date.now() - t, version: "v8" }; };
 H["POST /client-error"] = async (req, env, body) => {
   const ip = req.headers.get("CF-Connecting-IP") || "?";
   console.error("client-error", JSON.stringify({ ip: ip.slice(0, 7) + "…", msg: str(body.msg, 300), src: str(body.src, 200), line: num(body.line, 0, 1e7), ua: str(req.headers.get("User-Agent"), 160), page: str(body.page, 40) }));
