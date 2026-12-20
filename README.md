@@ -2,7 +2,7 @@
 
 **A restaurant and fast-food system that runs on our servers.** Till, recipe costing, stock, purchases, waste, expenses and profit & loss in one place, for owners, managers and cashiers. Built and hosted by [Midnight Ghost Studio](https://midnightghost.shop).
 
-- Live demo, no sign-up: **https://midnightghost.shop/console/?demo** (switch between owner, manager, cashier and the studio's Platform view)
+- Live demo, no sign-up: **https://panel.midnightghost.shop/?demo** (switch between owner, manager, cashier and the studio's Platform view)
 - Languages: English (default) · Français · ქართული
 
 <table><tr><td width="50%"><img src="assets/dashboard.jpg" alt="Dashboard" width="100%"><br><sub>Dashboard</sub></td><td width="50%"><img src="assets/kitchen.jpg" alt="Kitchen display" width="100%"><br><sub>Kitchen display</sub></td></tr>

@@ -593,8 +593,8 @@ function digestMail(lang, name, rows) {
   const html = `<!doctype html><html><body style="margin:0;background:#f4f3fa;padding:28px 12px;font-family:'Segoe UI',Helvetica,Arial,sans-serif"><table role="presentation" width="100%"><tr><td align="center"><table role="presentation" width="460" style="max-width:460px;width:100%;background:#fff;border-radius:16px;border:1px solid #e6e3f3">
 <tr><td style="padding:24px 26px 6px;font:700 15px/1.3 'Segoe UI',Arial;color:#16142a">Ghostdesk · ${esc2(name)}</td></tr>
 ${rows.map(([k, v]) => `<tr><td style="padding:8px 26px;border-top:1px solid #f0eef8;font:400 14px/1.4 'Segoe UI',Arial;color:#3c3a52"><span style="float:right;font-weight:700;color:#16142a">${esc2(v)}</span>${esc2(k)}</td></tr>`).join("")}
-<tr><td style="padding:18px 26px 26px"><a href="https://midnightghost.shop/console/" style="display:inline-block;background:#5b4ce0;color:#fff;text-decoration:none;font:600 14px 'Segoe UI',Arial;padding:11px 18px;border-radius:10px">${m.open}</a></td></tr></table></td></tr></table></body></html>`;
-  return { subject: m.s(name), html, text: rows.map(([k, v]) => `${k}: ${v}`).join("\n") + "\n\nhttps://midnightghost.shop/console/" };
+<tr><td style="padding:18px 26px 26px"><a href="https://panel.midnightghost.shop/" style="display:inline-block;background:#5b4ce0;color:#fff;text-decoration:none;font:600 14px 'Segoe UI',Arial;padding:11px 18px;border-radius:10px">${m.open}</a></td></tr></table></td></tr></table></body></html>`;
+  return { subject: m.s(name), html, text: rows.map(([k, v]) => `${k}: ${v}`).join("\n") + "\n\nhttps://panel.midnightghost.shop/" };
 }
 const esc2 = v => String(v).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 async function dailyDigest(env) {

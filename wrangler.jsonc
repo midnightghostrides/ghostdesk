@@ -9,5 +9,5 @@
     { "binding": "DB", "database_name": "ghostdesk", "database_id": "0a1ea2b0-c510-445d-9a18-2333adf92e67" }
   ],
   "send_email": [ { "name": "EMAIL" } ],
-  "vars": { "FROM": "studio@midnightghost.shop", "ORIGINS": "https://midnightghost.shop,https://www.midnightghost.shop,http://localhost:5201" }
+  "vars": { "FROM": "studio@midnightghost.shop", "ORIGINS": "https://panel.midnightghost.shop,https://midnightghost.shop,https://www.midnightghost.shop,http://localhost:5201" }
 }
