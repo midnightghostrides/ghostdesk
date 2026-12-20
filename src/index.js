@@ -70,7 +70,7 @@ function clean(type, j) {
   const id = idOk(j.id) ? j.id : null;
   switch (type) {
     case "ing": return { id, name: names(j.name), unit: ["kg", "l", "pcs"].includes(j.unit) ? j.unit : "kg", cost: num(j.cost, 0, 1e6) ?? 0, waste: num(j.waste, 0, 90) ?? 0, stock: num(j.stock, -1e7, 1e7) ?? 0, min: num(j.min, 0, 1e7) ?? 0, sup: str(j.sup, 80) };
-    case "item": return { id, cat: idOk(j.cat) ? j.cat : "", em: "", name: names(j.name), price: num(j.price, 0, 1e6) ?? 0, pack: num(j.pack, 0, 1e4) ?? 0, active: j.active !== false,
+    case "item": return { id, cat: idOk(j.cat) ? j.cat : "", em: "", name: names(j.name), price: num(j.price, 0, 1e6) ?? 0, pack: num(j.pack, 0, 1e4) ?? 0, active: j.active !== false, bc: typeof j.bc === "string" && /^[\w.-]{4,32}$/.test(j.bc.trim()) ? j.bc.trim() : "",
       recipe: (Array.isArray(j.recipe) ? j.recipe : []).slice(0, 60).map(l => l && idOk(l.item) ? { item: l.item, qty: num(l.qty, 0, 1e5) ?? 0 } : l && idOk(l.ing) ? { ing: l.ing, qty: num(l.qty, 0, 1e5) ?? 0 } : null).filter(Boolean) };
     case "cat": return { id, em: "", name: names(j.name) };
     case "zone": return { id, name: str(j.name, 60), fee: num(j.fee, 0, 1000) ?? 0, min: num(j.min, 0, 10000) ?? 0, eta: num(j.eta, 5, 240) ?? 30, active: j.active !== false };

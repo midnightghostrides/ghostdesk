@@ -20,6 +20,7 @@
 | **Kitchen display** | Tickets arrive from the till in seconds with order type, table and notes; the kitchen moves them New → Preparing → Ready → Served, with a sound for new tickets. |
 | **Refunds with a trail** | Owners and managers refund with a reason; the sale stays in history marked as refunded, leaves the reports, and its ingredients go back to stock. Every refund, price change, team change and settings change lands in the activity log. |
 | **Delivery / Livraison** | Phone, website and platform orders (Uber Eats, Deliveroo, Wolt, Glovo, Bolt Food). Customer address book with lookup by phone, zones with fee, minimum order and ETA, cash on delivery, a dispatch board (ready → on the way → delivered) with couriers, map and call links, and platform commissions in profit & loss. |
+| **Any POS terminal or tablet** | Runs on Android POS terminals (Sunmi, PAX, iMin and similar), Android tablets, iPads and handhelds, portrait or landscape. On landscape screens the till fits the screen, with big touch buttons and a compact icon menu. Installs as an app from Chrome, runs full screen and keeps the screen on. USB or Bluetooth barcode scanners add items to the cart, and receipts print on 80 or 58 mm thermal printers (or A4). Older devices get a light mode. |
 | **End of day in one click** | Z-report with orders, VAT, card and cash, dine-in / takeaway / delivery, discounts and refunds. |
 | **P&L without spreadsheets** | Revenue, VAT, cost of goods, expenses and net profit by day, week or month, plus menu engineering and a weekday × hour heatmap. |
 
