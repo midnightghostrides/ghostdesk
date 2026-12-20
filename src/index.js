@@ -2,8 +2,8 @@
 // Accounts (owner / manager / cashier) that sign in with an emailed one-time code, one restaurant per owner, server-side stock and cost logic.
 const DAY = 864e5;
 const ROLES = ["owner", "manager", "cashier"];
-const TYPES = { item: ["owner", "manager"], ing: ["owner", "manager"], cat: ["owner", "manager"], expense: ["owner"], hook: ["owner"] };
-const CASHIER_TYPES = ["item", "ing", "cat"];
+const TYPES = { item: ["owner", "manager"], ing: ["owner", "manager"], cat: ["owner", "manager"], expense: ["owner"], hook: ["owner"], zone: ["owner", "manager"], courier: ["owner", "manager"], cust: ["owner", "manager", "cashier"] };
+const CASHIER_TYPES = ["item", "ing", "cat", "zone", "courier", "cust"];
 const MANAGER_HIDDEN = ["expense", "log", "hook"];
 
 class HttpError extends Error { constructor(status, code) { super(code); this.status = status; this.code = code; } }
@@ -73,6 +73,9 @@ function clean(type, j) {
     case "item": return { id, cat: idOk(j.cat) ? j.cat : "", em: "", name: names(j.name), price: num(j.price, 0, 1e6) ?? 0, pack: num(j.pack, 0, 1e4) ?? 0, active: j.active !== false,
       recipe: (Array.isArray(j.recipe) ? j.recipe : []).slice(0, 60).map(l => l && idOk(l.item) ? { item: l.item, qty: num(l.qty, 0, 1e5) ?? 0 } : l && idOk(l.ing) ? { ing: l.ing, qty: num(l.qty, 0, 1e5) ?? 0 } : null).filter(Boolean) };
     case "cat": return { id, em: "", name: names(j.name) };
+    case "zone": return { id, name: str(j.name, 60), fee: num(j.fee, 0, 1000) ?? 0, min: num(j.min, 0, 10000) ?? 0, eta: num(j.eta, 5, 240) ?? 30, active: j.active !== false };
+    case "courier": return { id, name: str(j.name, 60), phone: phoneOk(j.phone) ? j.phone.trim() : "", active: j.active !== false };
+    case "cust": return { id, name: str(j.name, 80), phone: phoneOk(j.phone) ? j.phone.trim() : "", addr: str(j.addr, 200), note: str(j.note, 160), zone: idOk(j.zone) ? j.zone : "", n: num(j.n, 0, 1e6) ?? 0, last: num(j.last, 0, 1e14) ?? 0 };
     case "hook": { const url = str(j.url, 400); if (!/^https:\/\/[^\s/$.?#].[^\s]*$/i.test(url)) fail(400, "url");
       return { id, url, name: str(j.name, 60), events: (Array.isArray(j.events) ? j.events : []).filter(e => HOOK_EVENTS.includes(e)), active: j.active !== false, secret: /^[a-f0-9]{32}$/.test(j.secret) ? j.secret : rid(16) }; }
     case "expense": return { id, name: str(j.name, 80), cat: EXP_CATS.includes(j.cat) ? j.cat : "e_other", amount: num(j.amount, 0, 1e9) ?? 0, period: j.period === "once" ? "once" : "monthly", date: DATE.test(j.date) ? j.date : new Date().toISOString().slice(0, 10) };
@@ -82,13 +85,20 @@ function clean(type, j) {
   }
   fail(400, "type");
 }
+const CHANNELS = ["direct", "web", "ubereats", "deliveroo", "wolt", "glovo", "bolt"], DST = ["wait", "out", "done"];
+const phoneOk = v => typeof v === "string" && /^[+\d][\d\s().-]{5,24}$/.test(v.trim());
 const OTYPES = ["here", "away", "deliv"], OST = ["new", "prep", "ready", "done"], HOOK_EVENTS = ["order", "refund", "low_stock", "support"];
 function cleanOrder(o) {
   if (!o || typeof o !== "object" || !Number.isInteger(o.id) || !Number.isFinite(o.t) || !Array.isArray(o.lines)) return null;
   const lines = o.lines.slice(0, 60).filter(l => Array.isArray(l) && idOk(l[0])).map(([id, q, p, c]) => [id, num(q, 0, 999) ?? 0, num(p, 0, 1e6) ?? 0, num(c, 0, 1e6) ?? 0]);
   const x = { id: o.id, t: Math.round(o.t), pay: o.pay === "cash" ? "cash" : "card", disc: num(o.disc, 0, 50) ?? 0, lines, by: str(o.by, 80), type: OTYPES.includes(o.type) ? o.type : "here", st: "done" };
   if (o.void && typeof o.void === "object") x.void = { by: str(o.void.by, 80), t: num(o.void.t, 0, 1e14) ?? 0, reason: str(o.void.reason, 120) };
+  if (x.type === "deliv" && o.dl && typeof o.dl === "object") { x.dl = cleanDl(o.dl); x.ds = DST.includes(o.ds) ? o.ds : "done"; }
   return x;
+}
+function cleanDl(d) {
+  const ch = CHANNELS.includes(d.ch) ? d.ch : "direct";
+  return { ch, name: str(d.name, 80), phone: phoneOk(d.phone) ? d.phone.trim() : "", addr: str(d.addr, 200), note: str(d.note, 160), zone: idOk(d.zone) ? d.zone : "", fee: num(d.fee, 0, 1000) ?? 0, com: num(d.com, 0, 60) ?? 0, cod: d.cod === true, ref: str(d.ref, 40), eta: num(d.eta, 0, 240) ?? 0, cr: idOk(d.cr) ? d.cr : "", tout: num(d.tout, 0, 1e14) ?? 0, tdone: num(d.tdone, 0, 1e14) ?? 0 };
 }
 async function log(env, u, act, detail) {
   const now = Date.now(), e = { id: "l" + rid(6), t: now, by: u.name, role: u.role, act: str(act, 40), d: str(detail, 200) };
@@ -217,6 +227,17 @@ H["POST /orders"] = async (req, env, body, url, params, ctx) => {
   const disc = num(body.disc, 0, u.role === "cashier" ? 15 : 50) ?? 0;
   if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 60 || !body.lines.every(l => Array.isArray(l) && idOk(l[0]))) fail(400, "lines");
   const type = OTYPES.includes(body.type) ? body.type : "here", table = str(body.table, 12), note = str(body.note, 160);
+  let dl = null;
+  if (type === "deliv") {
+    const d = body.dl && typeof body.dl === "object" ? body.dl : {}, ch = CHANNELS.includes(d.ch) ? d.ch : "direct", own = ch === "direct" || ch === "web";
+    dl = cleanDl({ ...d, ch, cr: "", tout: 0, tdone: 0 });
+    if (own) {
+      if (!dl.phone || !dl.addr) fail(400, "delivery");
+      const z = dl.zone ? await env.DB.prepare("SELECT json FROM ent WHERE org = ? AND type = 'zone' AND id = ? AND deleted = 0").bind(u.org, dl.zone).first() : null;
+      if (z) { const zj = JSON.parse(z.json); dl.fee = zj.fee; dl.eta = zj.eta; } else dl.zone = "";
+      dl.com = 0;
+    } else { const oc = await orgOf(env, u.org); dl.fee = 0; dl.cod = false; dl.com = num(oc.cfg.com?.[ch], 0, 60) ?? 0; dl.phone = ""; dl.addr = ""; }
+  }
   const cid = typeof body.cid === "string" && /^[\w-]{6,40}$/.test(body.cid) ? body.cid : null;
   if (cid) { const ex = await env.DB.prepare("SELECT json FROM orders WHERE org = ? AND cid = ?").bind(u.org, cid).first(); if (ex) { const o = JSON.parse(ex.json); return { order: o, dup: true, changes: { ents: [], orders: [o] } }; } }
   const { I, G } = await loadIG(env, u.org);
@@ -228,7 +249,7 @@ H["POST /orders"] = async (req, env, body, url, params, ctx) => {
   }
   const now = Date.now(), ct = Number(body.t), t = Number.isFinite(ct) && ct > now - 7 * DAY && ct < now + 5 * 60e3 ? Math.round(ct) : now;
   const c = await env.DB.prepare("UPDATE orgs SET counter = counter + 1 WHERE id = ? RETURNING counter - 1 AS n").bind(u.org).first();
-  const order = { id: c.n, t, pay, disc, lines, by: u.name, type, st: "new", ...(table ? { table } : {}), ...(note ? { note } : {}), ...(cid ? { cid } : {}), ...(t < now - 60e3 ? { offline: 1 } : {}) };
+  const order = { id: c.n, t, pay, disc, lines, by: u.name, type, st: "new", ...(dl ? { dl, ds: "wait" } : {}), ...(table && !dl ? { table } : {}), ...(note ? { note } : {}), ...(cid ? { cid } : {}), ...(t < now - 60e3 ? { offline: 1 } : {}) };
   try { await env.DB.batch([
     env.DB.prepare("INSERT INTO orders(org,id,t,json,created,cid) VALUES(?,?,?,?,?,?)").bind(u.org, order.id, t, JSON.stringify(order), now, cid),
     env.DB.prepare("UPDATE ent SET json = json_set(json, '$.stock', round(json_extract(json, '$.stock') - d.v, 3)), updated = ?1 FROM (SELECT key AS k, value AS v FROM json_each(?2)) AS d WHERE ent.org = ?3 AND ent.type = 'ing' AND ent.id = d.k").bind(now, JSON.stringify(dec), u.org),
@@ -236,12 +257,18 @@ H["POST /orders"] = async (req, env, body, url, params, ctx) => {
     if (cid && /UNIQUE/i.test(String(e && e.message))) { const ex = await env.DB.prepare("SELECT json FROM orders WHERE org = ? AND cid = ?").bind(u.org, cid).first(); if (ex) { const o = JSON.parse(ex.json); return { order: o, dup: true, changes: { ents: [], orders: [o] } }; } }
     throw e;
   }
-  const after = await entsByIds(env, u.org, "ing", Object.keys(dec));
-  const total = r2(lines.reduce((a, l) => a + l[1] * l[2], 0) * (1 - disc / 100));
+  const after = await entsByIds(env, u.org, "ing", Object.keys(dec)), custs = [];
+  if (dl && dl.phone) {
+    const cid2 = "c" + (await sha(u.org + ":" + dl.phone.replace(/\D/g, ""))).slice(0, 16), old = await env.DB.prepare("SELECT json FROM ent WHERE org = ? AND type = 'cust' AND id = ?").bind(u.org, cid2).first();
+    const cj = { id: cid2, name: dl.name, phone: dl.phone, addr: dl.addr, note: dl.note, zone: dl.zone, n: (old ? JSON.parse(old.json).n || 0 : 0) + 1, last: now };
+    await env.DB.prepare("INSERT INTO ent(org,type,id,json,updated,deleted) VALUES(?1,'cust',?2,?3,?4,0) ON CONFLICT(org,type,id) DO UPDATE SET json = excluded.json, updated = excluded.updated, deleted = 0").bind(u.org, cid2, JSON.stringify(cj), now).run();
+    custs.push({ type: "cust", id: cid2, json: cj });
+  }
+  const total = r2(lines.reduce((a, l) => a + l[1] * l[2], 0) * (1 - disc / 100) + (dl ? dl.fee : 0));
   fire(env, ctx, u.org, "order", { id: order.id, total, pay, type, table: table || undefined, items: lines.map(l => ({ id: l[0], name: I[l[0]]?.name?.en, qty: l[1] })), by: u.name }, `New order #${order.id} · ${total} · ${lines.map(l => `${l[1]}× ${I[l[0]]?.name?.en || l[0]}`).join(", ")}`);
   const crossed = after.filter(e => { const old = G[e.id]; return old && old.stock >= old.min && e.json.stock < e.json.min; });
   if (crossed.length) fire(env, ctx, u.org, "low_stock", { items: crossed.map(e => ({ id: e.id, name: e.json.name.en, stock: e.json.stock, min: e.json.min, unit: e.json.unit })) }, `Low stock: ${crossed.map(e => `${e.json.name.en} ${e.json.stock} ${e.json.unit}`).join(", ")}`);
-  return { order, changes: { ents: after, orders: [order] }, counter: c.n + 1 };
+  return { order, changes: { ents: [...after, ...custs], orders: [order] }, counter: c.n + 1 };
 };
 
 // kitchen status: new -> prep -> ready -> done. "created" doubles as the change marker that /changes reads.
@@ -252,6 +279,19 @@ H["POST /orders/status"] = async (req, env, body, url, [id]) => {
   if (!row) fail(404, "order");
   const o = JSON.parse(row.json); return { changes: { ents: [], orders: [o] } };
 };
+// delivery dispatch: assign a courier, send out, mark delivered (any role)
+H["POST /orders/deliv"] = async (req, env, body, url, [id], ctx) => {
+  const u = await auth(req, env), n = Number(id); if (!Number.isInteger(n)) fail(400, "id");
+  const row = await env.DB.prepare("SELECT json FROM orders WHERE org = ? AND id = ?").bind(u.org, n).first(); if (!row) fail(404, "order");
+  const o = JSON.parse(row.json); if (o.type !== "deliv" || !o.dl) fail(400, "delivery"); if (o.void) fail(409, "already");
+  const now = Date.now();
+  if (body.cr !== undefined) { if (body.cr && !(await env.DB.prepare("SELECT 1 FROM ent WHERE org = ? AND type = 'courier' AND id = ? AND deleted = 0").bind(u.org, String(body.cr)).first())) fail(400, "courier"); o.dl.cr = body.cr ? String(body.cr) : ""; }
+  if (body.ds !== undefined) { if (!DST.includes(body.ds)) fail(400, "fields"); o.ds = body.ds; if (body.ds === "out") { o.dl.tout = now; if (o.st !== "done") o.st = "done"; } if (body.ds === "done") { o.dl.tdone = now; o.st = "done"; } if (body.ds === "wait") { o.dl.tout = 0; o.dl.tdone = 0; } }
+  await env.DB.prepare("UPDATE orders SET json = ?1, created = ?2 WHERE org = ?3 AND id = ?4").bind(JSON.stringify(o), now, u.org, n).run();
+  if (body.ds === "out" || body.ds === "done") fire(env, ctx, u.org, "order", { id: n, delivery: body.ds }, `Delivery #${n} · ${body.ds === "out" ? "out for delivery" : "delivered"}`);
+  return { changes: { ents: [], orders: [o] } };
+};
+
 // void / refund: owner or manager, with a reason; ingredients go back to stock; the sale stays in history, marked void
 H["POST /orders/void"] = async (req, env, body, url, [id], ctx) => {
   const u = await auth(req, env); need(u, ["owner", "manager"]);
@@ -329,7 +369,8 @@ H["POST /stocktake"] = async (req, env, body) => {
 };
 H["PUT /cfg"] = async (req, env, body) => {
   const u = await auth(req, env); need(u, ["owner"]);
-  const c = body.cfg || {}, cfg = { name: str(c.name, 80) || "Ghostdesk", cur: ["GEL", "EUR", "USD"].includes(c.cur) ? c.cur : "GEL", vat: num(c.vat, 0, 40) ?? 18, target: num(c.target, 5, 80) ?? 33, digest: c.digest === true, lang: ["en", "fr", "ka"].includes(c.lang) ? c.lang : "en" };
+  const c = body.cfg || {}, cfg = { name: str(c.name, 80) || "Ghostdesk", cur: ["GEL", "EUR", "USD"].includes(c.cur) ? c.cur : "GEL", vat: num(c.vat, 0, 40) ?? 18, target: num(c.target, 5, 80) ?? 33, digest: c.digest === true, lang: ["en", "fr", "ka"].includes(c.lang) ? c.lang : "en",
+    com: Object.fromEntries(CHANNELS.filter(k => k !== "direct" && k !== "web").map(k => [k, num(c.com?.[k], 0, 60) ?? 0])) };
   await env.DB.prepare("UPDATE orgs SET cfg = ?, name = ?, updated = ? WHERE id = ?").bind(JSON.stringify(cfg), cfg.name, Date.now(), u.org).run();
   await log(env, u, "settings", `${cfg.name} · ${cfg.cur} · VAT ${cfg.vat}% · target ${cfg.target}%`);
   return { cfg };

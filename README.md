@@ -19,6 +19,7 @@
 | **No passwords to leak** | Everyone signs in with a one-time code sent by email. Each role sees only what it needs: cashiers never see profit. |
 | **Kitchen display** | Tickets arrive from the till in seconds with order type, table and notes; the kitchen moves them New → Preparing → Ready → Served, with a sound for new tickets. |
 | **Refunds with a trail** | Owners and managers refund with a reason; the sale stays in history marked as refunded, leaves the reports, and its ingredients go back to stock. Every refund, price change, team change and settings change lands in the activity log. |
+| **Delivery / Livraison** | Phone, website and platform orders (Uber Eats, Deliveroo, Wolt, Glovo, Bolt Food). Customer address book with lookup by phone, zones with fee, minimum order and ETA, cash on delivery, a dispatch board (ready → on the way → delivered) with couriers, map and call links, and platform commissions in profit & loss. |
 | **End of day in one click** | Z-report with orders, VAT, card and cash, dine-in / takeaway / delivery, discounts and refunds. |
 | **P&L without spreadsheets** | Revenue, VAT, cost of goods, expenses and net profit by day, week or month, plus menu engineering and a weekday × hour heatmap. |
 
