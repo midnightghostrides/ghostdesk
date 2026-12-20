@@ -22,6 +22,18 @@
 | **End of day in one click** | Z-report with orders, VAT, card and cash, dine-in / takeaway / delivery, discounts and refunds. |
 | **P&L without spreadsheets** | Revenue, VAT, cost of goods, expenses and net profit by day, week or month, plus menu engineering and a weekday × hour heatmap. |
 
+## Platform (super admin)
+
+Midnight Ghost Studio runs every restaurant from one panel: reports, tasks, all accounts, roles & access, clients (plan, status, export), support tickets, announcements shown inside every restaurant, moderation flags (new sign-ups, high refunds, idle, overdue), finance, billing, activity log, integrations and system health. Super admins are listed only in the server's `SUPERADMINS` secret; a suspended restaurant is locked out, super admins never are.
+
+## Integrations
+
+- **Webhooks** per restaurant: Slack and Discord get a readable message, any other https URL gets JSON signed with HMAC-SHA256 (`X-Ghostdesk-Signature`). Events: new order, refund, low stock, support reply.
+- **Daily email summary** at 07:00 Paris (Cloudflare cron): owners who opt in get yesterday's revenue, orders, food cost, refunds and low stock; super admins get a platform report.
+- **Uptime check**: `GET /health`, for UptimeRobot, Better Stack or similar.
+- **Error reports**: the app sends uncaught errors to `/client-error`; they appear in Cloudflare Workers logs (observability on).
+- Ready to connect: Stripe (plan payments), Telegram (alerts).
+
 ## Server
 
 This repository is the API behind the app: a **Cloudflare Worker** with a **D1** (SQLite) database in Western Europe.

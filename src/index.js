@@ -2,9 +2,9 @@
 // Accounts (owner / manager / cashier) that sign in with an emailed one-time code, one restaurant per owner, server-side stock and cost logic.
 const DAY = 864e5;
 const ROLES = ["owner", "manager", "cashier"];
-const TYPES = { item: ["owner", "manager"], ing: ["owner", "manager"], cat: ["owner", "manager"], expense: ["owner"] };
+const TYPES = { item: ["owner", "manager"], ing: ["owner", "manager"], cat: ["owner", "manager"], expense: ["owner"], hook: ["owner"] };
 const CASHIER_TYPES = ["item", "ing", "cat"];
-const MANAGER_HIDDEN = ["expense", "log"];
+const MANAGER_HIDDEN = ["expense", "log", "hook"];
 
 class HttpError extends Error { constructor(status, code) { super(code); this.status = status; this.code = code; } }
 const fail = (status, code) => { throw new HttpError(status, code); };
@@ -39,13 +39,16 @@ async function auth(req, env) {
   const h = req.headers.get("Authorization") || "";
   const tok = h.startsWith("Bearer ") ? h.slice(7) : "";
   if (!tok || tok.length > 100) fail(401, "auth");
-  const u = await env.DB.prepare("SELECT u.id,u.org,u.email,u.name,u.role,u.active,s.exp FROM sessions s JOIN users u ON u.id = s.uid WHERE s.tok = ?").bind(await sha(tok)).first();
+  const u = await env.DB.prepare("SELECT u.id,u.org,u.email,u.name,u.role,u.active,s.exp,json_extract(p.json,'$.status') AS ost FROM sessions s JOIN users u ON u.id = s.uid LEFT JOIN ent p ON p.org = '_sys' AND p.type = 'plan' AND p.id = u.org AND p.deleted = 0 WHERE s.tok = ?").bind(await sha(tok)).first();
   if (!u || !u.active || u.exp < Date.now()) fail(401, "auth");
+  if (u.ost === "suspended" && !isSuper(env, u)) fail(403, "suspended");
   u.tokHash = await sha(tok);
   return u;
 }
 const need = (u, roles) => { if (!roles.includes(u.role)) fail(403, "forbidden"); };
 const pubUser = u => ({ id: u.id, email: u.email, name: u.name, role: u.role });
+const SYS = "_sys";
+const isSuper = (env, u) => !!u && !!u.email && String(env.SUPERADMINS || "").toLowerCase().split(",").map(x => x.trim()).filter(Boolean).includes(u.email);
 async function orgOf(env, id) { const o = await env.DB.prepare("SELECT id,name,cfg,counter,updated FROM orgs WHERE id = ?").bind(id).first(); if (!o) fail(404, "org"); return { ...o, cfg: JSON.parse(o.cfg) }; }
 async function loadIG(env, org) {
   const { results } = await env.DB.prepare("SELECT type,id,json FROM ent WHERE org = ? AND type IN ('item','ing') AND deleted = 0").bind(org).all();
@@ -70,6 +73,8 @@ function clean(type, j) {
     case "item": return { id, cat: idOk(j.cat) ? j.cat : "", em: "", name: names(j.name), price: num(j.price, 0, 1e6) ?? 0, pack: num(j.pack, 0, 1e4) ?? 0, active: j.active !== false,
       recipe: (Array.isArray(j.recipe) ? j.recipe : []).slice(0, 60).map(l => l && idOk(l.item) ? { item: l.item, qty: num(l.qty, 0, 1e5) ?? 0 } : l && idOk(l.ing) ? { ing: l.ing, qty: num(l.qty, 0, 1e5) ?? 0 } : null).filter(Boolean) };
     case "cat": return { id, em: "", name: names(j.name) };
+    case "hook": { const url = str(j.url, 400); if (!/^https:\/\/[^\s/$.?#].[^\s]*$/i.test(url)) fail(400, "url");
+      return { id, url, name: str(j.name, 60), events: (Array.isArray(j.events) ? j.events : []).filter(e => HOOK_EVENTS.includes(e)), active: j.active !== false, secret: /^[a-f0-9]{32}$/.test(j.secret) ? j.secret : rid(16) }; }
     case "expense": return { id, name: str(j.name, 80), cat: EXP_CATS.includes(j.cat) ? j.cat : "e_other", amount: num(j.amount, 0, 1e9) ?? 0, period: j.period === "once" ? "once" : "monthly", date: DATE.test(j.date) ? j.date : new Date().toISOString().slice(0, 10) };
     case "purchase": return { id, date: DATE.test(j.date) ? j.date : new Date().toISOString().slice(0, 10), sup: str(j.sup, 80), inv: str(j.inv, 60),
       lines: (Array.isArray(j.lines) ? j.lines : []).slice(0, 80).map(l => l && idOk(l.ing) ? { ing: l.ing, qty: num(l.qty, 0, 1e6) ?? 0, total: num(l.total, 0, 1e9) ?? 0 } : null).filter(Boolean) };
@@ -77,7 +82,7 @@ function clean(type, j) {
   }
   fail(400, "type");
 }
-const OTYPES = ["here", "away", "deliv"], OST = ["new", "prep", "ready", "done"];
+const OTYPES = ["here", "away", "deliv"], OST = ["new", "prep", "ready", "done"], HOOK_EVENTS = ["order", "refund", "low_stock", "support"];
 function cleanOrder(o) {
   if (!o || typeof o !== "object" || !Number.isInteger(o.id) || !Number.isFinite(o.t) || !Array.isArray(o.lines)) return null;
   const lines = o.lines.slice(0, 60).filter(l => Array.isArray(l) && idOk(l[0])).map(([id, q, p, c]) => [id, num(q, 0, 999) ?? 0, num(p, 0, 1e6) ?? 0, num(c, 0, 1e6) ?? 0]);
@@ -174,6 +179,8 @@ H["POST /auth/verify"] = async (req, env, body) => {
   }
   const u = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first();
   if (!u || !u.active) fail(401, "bad_code");
+  const pl = await env.DB.prepare("SELECT json_extract(json,'$.status') AS st FROM ent WHERE org = '_sys' AND type = 'plan' AND id = ? AND deleted = 0").bind(u.org).first();
+  if (pl && pl.st === "suspended" && !isSuper(env, u)) fail(403, "suspended");
   await env.DB.prepare("DELETE FROM sessions WHERE uid = ?1 AND (exp < ?2 OR tok NOT IN (SELECT tok FROM sessions WHERE uid = ?1 ORDER BY exp DESC LIMIT 9))").bind(u.id, now).run();
   return { token: await newSession(env, u.id), user: pubUser(u) };
 };
@@ -189,7 +196,8 @@ H["GET /state"] = async (req, env, body, url) => {
     env.DB.prepare("SELECT type,id,json FROM ent WHERE org = ? AND deleted = 0").bind(u.org).all(),
     env.DB.prepare("SELECT json FROM orders WHERE org = ? AND t >= ? ORDER BY t").bind(u.org, from).all(),
   ]);
-  return { now, user: pubUser(u), cfg: o.cfg, counter: o.counter, ents: ents.results.filter(r => visible(u, r.type)).map(r => ({ type: r.type, id: r.id, json: JSON.parse(r.json) })), orders: orders.results.map(r => JSON.parse(r.json)) };
+  const anns = (await env.DB.prepare("SELECT json FROM ent WHERE org = '_sys' AND type = 'ann' AND deleted = 0").all()).results.map(r => JSON.parse(r.json)).filter(a => a.active);
+  return { now, user: { ...pubUser(u), super: isSuper(env, u) }, anns, cfg: o.cfg, counter: o.counter, ents: ents.results.filter(r => visible(u, r.type)).map(r => ({ type: r.type, id: r.id, json: JSON.parse(r.json) })), orders: orders.results.map(r => JSON.parse(r.json)) };
 };
 const visible = (u, type) => u.role === "owner" || (u.role === "manager" && !MANAGER_HIDDEN.includes(type)) || (u.role === "cashier" && CASHIER_TYPES.includes(type));
 H["GET /changes"] = async (req, env, body, url) => {
@@ -203,7 +211,7 @@ H["GET /changes"] = async (req, env, body, url) => {
   return { now, cfg: o.updated > since ? o.cfg : undefined, counter: o.counter, ents: ents.results.filter(r => visible(u, r.type)).map(r => ({ type: r.type, id: r.id, json: JSON.parse(r.json), deleted: r.deleted })), orders: orders.results.map(r => JSON.parse(r.json)) };
 };
 
-H["POST /orders"] = async (req, env, body) => {
+H["POST /orders"] = async (req, env, body, url, params, ctx) => {
   const u = await auth(req, env);
   const pay = body.pay === "cash" ? "cash" : body.pay === "card" ? "card" : fail(400, "pay");
   const disc = num(body.disc, 0, u.role === "cashier" ? 15 : 50) ?? 0;
@@ -228,7 +236,12 @@ H["POST /orders"] = async (req, env, body) => {
     if (cid && /UNIQUE/i.test(String(e && e.message))) { const ex = await env.DB.prepare("SELECT json FROM orders WHERE org = ? AND cid = ?").bind(u.org, cid).first(); if (ex) { const o = JSON.parse(ex.json); return { order: o, dup: true, changes: { ents: [], orders: [o] } }; } }
     throw e;
   }
-  return { order, changes: { ents: await entsByIds(env, u.org, "ing", Object.keys(dec)), orders: [order] }, counter: c.n + 1 };
+  const after = await entsByIds(env, u.org, "ing", Object.keys(dec));
+  const total = r2(lines.reduce((a, l) => a + l[1] * l[2], 0) * (1 - disc / 100));
+  fire(env, ctx, u.org, "order", { id: order.id, total, pay, type, table: table || undefined, items: lines.map(l => ({ id: l[0], name: I[l[0]]?.name?.en, qty: l[1] })), by: u.name }, `New order #${order.id} · ${total} · ${lines.map(l => `${l[1]}× ${I[l[0]]?.name?.en || l[0]}`).join(", ")}`);
+  const crossed = after.filter(e => { const old = G[e.id]; return old && old.stock >= old.min && e.json.stock < e.json.min; });
+  if (crossed.length) fire(env, ctx, u.org, "low_stock", { items: crossed.map(e => ({ id: e.id, name: e.json.name.en, stock: e.json.stock, min: e.json.min, unit: e.json.unit })) }, `Low stock: ${crossed.map(e => `${e.json.name.en} ${e.json.stock} ${e.json.unit}`).join(", ")}`);
+  return { order, changes: { ents: after, orders: [order] }, counter: c.n + 1 };
 };
 
 // kitchen status: new -> prep -> ready -> done. "created" doubles as the change marker that /changes reads.
@@ -240,7 +253,7 @@ H["POST /orders/status"] = async (req, env, body, url, [id]) => {
   const o = JSON.parse(row.json); return { changes: { ents: [], orders: [o] } };
 };
 // void / refund: owner or manager, with a reason; ingredients go back to stock; the sale stays in history, marked void
-H["POST /orders/void"] = async (req, env, body, url, [id]) => {
+H["POST /orders/void"] = async (req, env, body, url, [id], ctx) => {
   const u = await auth(req, env); need(u, ["owner", "manager"]);
   const n = Number(id), reason = str(body.reason, 120); if (!Number.isInteger(n) || !reason) fail(400, "fields");
   const row = await env.DB.prepare("SELECT json FROM orders WHERE org = ? AND id = ?").bind(u.org, n).first(); if (!row) fail(404, "order");
@@ -254,6 +267,7 @@ H["POST /orders/void"] = async (req, env, body, url, [id]) => {
   ]);
   const total = r2(o.lines.reduce((a, l) => a + l[1] * l[2], 0) * (1 - (o.disc || 0) / 100));
   await log(env, u, "void", `#${n} · ${total} · ${reason}`);
+  fire(env, ctx, u.org, "refund", { id: n, total, reason, by: u.name }, `Refund #${n} · ${total} · ${reason} (${u.name})`);
   return { changes: { ents: await entsByIds(env, u.org, "ing", Object.keys(back)), orders: [o] } };
 };
 
@@ -315,7 +329,7 @@ H["POST /stocktake"] = async (req, env, body) => {
 };
 H["PUT /cfg"] = async (req, env, body) => {
   const u = await auth(req, env); need(u, ["owner"]);
-  const c = body.cfg || {}, cfg = { name: str(c.name, 80) || "Ghostdesk", cur: ["GEL", "EUR", "USD"].includes(c.cur) ? c.cur : "GEL", vat: num(c.vat, 0, 40) ?? 18, target: num(c.target, 5, 80) ?? 33 };
+  const c = body.cfg || {}, cfg = { name: str(c.name, 80) || "Ghostdesk", cur: ["GEL", "EUR", "USD"].includes(c.cur) ? c.cur : "GEL", vat: num(c.vat, 0, 40) ?? 18, target: num(c.target, 5, 80) ?? 33, digest: c.digest === true, lang: ["en", "fr", "ka"].includes(c.lang) ? c.lang : "en" };
   await env.DB.prepare("UPDATE orgs SET cfg = ?, name = ?, updated = ? WHERE id = ?").bind(JSON.stringify(cfg), cfg.name, Date.now(), u.org).run();
   await log(env, u, "settings", `${cfg.name} · ${cfg.cur} · VAT ${cfg.vat}% · target ${cfg.target}%`);
   return { cfg };
@@ -377,13 +391,197 @@ H["DELETE /users"] = async (req, env, body, url, [id]) => {
   return { ok: true };
 };
 
+/* ---------- webhooks ---------- */
+// Slack and Discord incoming-webhook URLs get a readable message; any other https URL gets signed JSON (X-Ghostdesk-Signature: HMAC-SHA256 of the body).
+async function hmac(secret, msg) { const k = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]); return hex(await crypto.subtle.sign("HMAC", k, enc.encode(msg))); }
+async function deliver(h, event, data, text, orgName) {
+  const host = new URL(h.url).hostname, msg = `${orgName} · ${text}`;
+  const payload = host === "hooks.slack.com" ? { text: msg } : /(^|\.)discord(app)?\.com$/.test(host) ? { content: msg.slice(0, 1900) } : { event, org: orgName, t: Date.now(), data };
+  const b = JSON.stringify(payload);
+  try { const r = await fetch(h.url, { method: "POST", headers: { "Content-Type": "application/json", "User-Agent": "Ghostdesk-Webhooks/1", "X-Ghostdesk-Event": event, "X-Ghostdesk-Signature": await hmac(h.secret, b) }, body: b, signal: AbortSignal.timeout(5000) }); return r.status; }
+  catch (e) { console.error("hook", h.id, e && e.message); return 0; }
+}
+function fire(env, ctx, org, event, data, text) {
+  if (!ctx) return;
+  ctx.waitUntil((async () => {
+    const { results } = await env.DB.prepare("SELECT json FROM ent WHERE org = ? AND type = 'hook' AND deleted = 0").bind(org).all();
+    const hooks = results.map(r => JSON.parse(r.json)).filter(h => h.active && h.events.includes(event)); if (!hooks.length) return;
+    const o = await env.DB.prepare("SELECT name FROM orgs WHERE id = ?").bind(org).first();
+    await Promise.all(hooks.map(h => deliver(h, event, data, text, o?.name || "Ghostdesk")));
+  })());
+}
+H["POST /hooks/test"] = async (req, env, body, url, [id]) => {
+  const u = await auth(req, env); need(u, ["owner"]);
+  const r = await env.DB.prepare("SELECT json FROM ent WHERE org = ? AND type = 'hook' AND id = ? AND deleted = 0").bind(u.org, id).first(); if (!r) fail(404, "hook");
+  await limit(env, "hooktest:" + u.org, 20, 3600e3);
+  const o = await orgOf(env, u.org), status = await deliver(JSON.parse(r.json), "test", { ok: true }, "Test message from Ghostdesk ✓", o.name);
+  return { status };
+};
+
+/* ---------- support (restaurant side) ---------- */
+H["GET /support"] = async (req, env) => {
+  const u = await auth(req, env); need(u, ["owner", "manager"]);
+  const { results } = await env.DB.prepare("SELECT json FROM ent WHERE org = '_sys' AND type = 'ticket' AND deleted = 0 AND json_extract(json,'$.org') = ? ORDER BY updated DESC LIMIT 50").bind(u.org).all();
+  return { tickets: results.map(r => JSON.parse(r.json)) };
+};
+H["POST /support"] = async (req, env, body) => {
+  const u = await auth(req, env); need(u, ["owner", "manager"]);
+  const subject = str(body.subject, 120), text = str(body.body, 3000); if (!subject || !text) fail(400, "fields");
+  await limit(env, "ticket:" + u.org, 10, DAY);
+  const o = await orgOf(env, u.org), now = Date.now();
+  const tk = { id: "t" + rid(6), org: u.org, orgName: o.name, by: u.name, email: u.email, subject, status: "open", t: now, msgs: [{ by: u.name, admin: false, body: text, t: now }] };
+  await env.DB.prepare("INSERT INTO ent(org,type,id,json,updated) VALUES(?,?,?,?,?)").bind(SYS, "ticket", tk.id, JSON.stringify(tk), now).run();
+  return { ticket: tk };
+};
+H["POST /support/reply"] = async (req, env, body, url, [id]) => {
+  const u = await auth(req, env); need(u, ["owner", "manager"]); const text = str(body.body, 3000); if (!text) fail(400, "fields");
+  const r = await env.DB.prepare("SELECT json FROM ent WHERE org = '_sys' AND type = 'ticket' AND id = ? AND deleted = 0").bind(id).first(); if (!r) fail(404, "ticket");
+  const tk = JSON.parse(r.json); if (tk.org !== u.org) fail(404, "ticket");
+  const now = Date.now(); tk.msgs = [...tk.msgs, { by: u.name, admin: false, body: text, t: now }].slice(-60); tk.status = "open";
+  await env.DB.prepare("UPDATE ent SET json = ?, updated = ? WHERE org = '_sys' AND type = 'ticket' AND id = ?").bind(JSON.stringify(tk), now, id).run();
+  return { ticket: tk };
+};
+
+/* ---------- platform (super admin) ---------- */
+// Super admins are listed in the SUPERADMINS secret (comma-separated emails); nobody can grant it from the app.
+async function sup(req, env) { const u = await auth(req, env); if (!isSuper(env, u)) fail(403, "forbidden"); return u; }
+async function alog(env, u, act, d) { const now = Date.now(), e = { id: "a" + rid(6), t: now, by: u.email, act: str(act, 40), d: str(d, 240) }; await env.DB.prepare("INSERT INTO ent(org,type,id,json,updated) VALUES(?,?,?,?,?)").bind(SYS, "alog", e.id, JSON.stringify(e), now).run(); }
+const PLANS = ["trial", "starter", "pro", "custom"], PSTATUS = ["trial", "active", "overdue", "suspended"];
+function cleanSys(type, j) {
+  if (!j || typeof j !== "object") fail(400, "bad_json");
+  const date = v => DATE.test(v) ? v : "";
+  if (type === "plan") return { plan: PLANS.includes(j.plan) ? j.plan : "trial", price: num(j.price, 0, 1e6) ?? 0, cur: ["EUR", "USD", "GEL"].includes(j.cur) ? j.cur : "EUR", status: PSTATUS.includes(j.status) ? j.status : "trial", due: date(j.due), note: str(j.note, 300), paid: (Array.isArray(j.paid) ? j.paid : []).slice(-36).map(p => ({ t: num(p.t, 0, 1e14) ?? 0, amount: num(p.amount, 0, 1e6) ?? 0 })) };
+  if (type === "ann") return { title: str(j.title, 120), body: str(j.body, 600), level: ["info", "warn", "ok"].includes(j.level) ? j.level : "info", active: j.active !== false, t: num(j.t, 0, 1e14) || Date.now() };
+  if (type === "task") return { title: str(j.title, 160), done: j.done === true, due: date(j.due), t: num(j.t, 0, 1e14) || Date.now() };
+  fail(400, "type");
+}
+H["GET /admin/state"] = async (req, env) => {
+  const u = await sup(req, env), now = Date.now(), d30 = now - 30 * DAY;
+  const q = (sql, ...b) => env.DB.prepare(sql).bind(...b).all().then(r => r.results);
+  const [orgs, users, sessions, agg, last, daily, sys, counts] = await Promise.all([
+    q("SELECT id,name,cfg,created FROM orgs ORDER BY created DESC"),
+    q("SELECT id,org,email,name,role,active,created FROM users ORDER BY created DESC"),
+    q("SELECT uid, count(*) AS n, max(exp) AS last FROM sessions WHERE exp > ? GROUP BY uid", now),
+    q(`SELECT o.org, count(DISTINCT o.id) AS n, sum(CASE WHEN json_extract(o.json,'$.void') IS NULL THEN json_extract(l.value,'$[1]') * json_extract(l.value,'$[2]') * (1 - coalesce(json_extract(o.json,'$.disc'),0) / 100.0) ELSE 0 END) AS rev,
+       count(DISTINCT CASE WHEN json_extract(o.json,'$.void') IS NOT NULL THEN o.id END) AS refunds FROM orders o, json_each(o.json,'$.lines') l WHERE o.t > ? GROUP BY o.org`, d30),
+    q("SELECT org, max(created) AS last, max(t) AS lastT FROM orders GROUP BY org"),
+    q(`SELECT date(o.t / 1000, 'unixepoch') AS d, count(*) AS n FROM orders o WHERE o.t > ? AND json_extract(o.json,'$.void') IS NULL GROUP BY 1 ORDER BY 1`, d30),
+    q("SELECT type,id,json FROM ent WHERE org = '_sys' AND deleted = 0"),
+    q("SELECT (SELECT count(*) FROM orgs) AS orgs, (SELECT count(*) FROM users) AS users, (SELECT count(*) FROM sessions WHERE exp > ?) AS sessions, (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM ent) AS ents, (SELECT count(*) FROM codes) AS codes, (SELECT count(*) FROM hits) AS hits", now),
+  ]);
+  const A = Object.fromEntries(agg.map(r => [r.org, r])), Lt = Object.fromEntries(last.map(r => [r.org, r])), Sx = Object.fromEntries(sessions.map(r => [r.uid, r]));
+  const by = t => sys.filter(r => r.type === t).map(r => ({ id: r.id, ...JSON.parse(r.json) }));
+  const plans = Object.fromEntries(by("plan").map(p => [p.id, p]));
+  return {
+    now, me: u.email, supers: String(env.SUPERADMINS || "").split(",").map(x => x.trim()).filter(Boolean),
+    orgs: orgs.map(o => { const c = JSON.parse(o.cfg), own = users.find(x => x.org === o.id && x.role === "owner");
+      return { id: o.id, name: o.name, cur: c.cur, vat: c.vat, created: o.created, owner: own ? { name: own.name, email: own.email } : null, users: users.filter(x => x.org === o.id).length,
+        orders30: A[o.id]?.n || 0, rev30: r2(A[o.id]?.rev || 0), refunds30: A[o.id]?.refunds || 0, last: Lt[o.id]?.lastT || 0, plan: plans[o.id] || null }; }),
+    users: users.map(x => ({ ...x, sessions: Sx[x.id]?.n || 0, super: isSuper(env, x) })),
+    daily, tickets: by("ticket").sort((a, b) => b.t - a.t), anns: by("ann").sort((a, b) => b.t - a.t), tasks: by("task").sort((a, b) => a.done - b.done || b.t - a.t), alog: by("alog").sort((a, b) => b.t - a.t).slice(0, 200),
+    counts: counts[0], integrations: { resend: !!env.RESEND_KEY, email: !!env.EMAIL, d1: true, supers: !!env.SUPERADMINS, cron: true },
+  };
+};
+H["PUT /admin/plan"] = async (req, env, body, url, [org]) => {
+  const u = await sup(req, env); const o = await env.DB.prepare("SELECT name FROM orgs WHERE id = ?").bind(org).first(); if (!o) fail(404, "org");
+  const p = cleanSys("plan", body.json || {}), now = Date.now();
+  await env.DB.prepare("INSERT INTO ent(org,type,id,json,updated,deleted) VALUES(?1,'plan',?2,?3,?4,0) ON CONFLICT(org,type,id) DO UPDATE SET json = excluded.json, updated = excluded.updated, deleted = 0").bind(SYS, org, JSON.stringify(p), now).run();
+  const supers = String(env.SUPERADMINS || "").toLowerCase().split(",").map(x => x.trim()).filter(Boolean);
+  if (p.status === "suspended") await env.DB.prepare("DELETE FROM sessions WHERE uid IN (SELECT id FROM users WHERE org = ?1 AND email NOT IN (SELECT value FROM json_each(?2)))").bind(org, JSON.stringify(supers)).run();
+  await alog(env, u, "plan", `${o.name} · ${p.plan} · ${p.price} ${p.cur} · ${p.status}${p.due ? " · due " + p.due : ""}`);
+  return { plan: { id: org, ...p } };
+};
+for (const t of ["ann", "task"]) {
+  H[`PUT /admin/${t}`] = async (req, env, body, url, [id]) => {
+    const u = await sup(req, env); if (!ID.test(id || "")) fail(400, "id"); const j = cleanSys(t, body.json || {}), now = Date.now();
+    await env.DB.prepare("INSERT INTO ent(org,type,id,json,updated,deleted) VALUES(?1,?2,?3,?4,?5,0) ON CONFLICT(org,type,id) DO UPDATE SET json = excluded.json, updated = excluded.updated, deleted = 0").bind(SYS, t, id, JSON.stringify(j), now).run();
+    if (t === "ann") await alog(env, u, "ann", `${j.title} · ${j.active ? "on" : "off"}`);
+    return { [t]: { id, ...j } };
+  };
+  H[`DELETE /admin/${t}`] = async (req, env, body, url, [id]) => {
+    const u = await sup(req, env); await env.DB.prepare("UPDATE ent SET deleted = 1, updated = ? WHERE org = '_sys' AND type = ? AND id = ?").bind(Date.now(), t, id).run();
+    if (t === "ann") await alog(env, u, "ann_del", id); return { ok: true };
+  };
+}
+H["POST /admin/ticket"] = async (req, env, body, url, [id]) => {
+  const u = await sup(req, env); const r = await env.DB.prepare("SELECT json FROM ent WHERE org = '_sys' AND type = 'ticket' AND id = ? AND deleted = 0").bind(id).first(); if (!r) fail(404, "ticket");
+  const tk = JSON.parse(r.json), now = Date.now(), text = str(body.body, 3000);
+  if (text) tk.msgs = [...tk.msgs, { by: "Ghostdesk support", admin: true, body: text, t: now }].slice(-60);
+  tk.status = ["open", "answered", "closed"].includes(body.status) ? body.status : text ? "answered" : tk.status;
+  await env.DB.prepare("UPDATE ent SET json = ?, updated = ? WHERE org = '_sys' AND type = 'ticket' AND id = ?").bind(JSON.stringify(tk), now, id).run();
+  await alog(env, u, "ticket", `${tk.orgName} · ${tk.subject} · ${tk.status}`);
+  return { ticket: { id, ...tk } };
+};
+H["PATCH /admin/user"] = async (req, env, body, url, [id]) => {
+  const u = await sup(req, env); if (id === u.id) fail(400, "self");
+  const t = await env.DB.prepare("SELECT name,email FROM users WHERE id = ?").bind(id).first(); if (!t) fail(404, "user");
+  const st = [];
+  if (body.active === 0 || body.active === 1) st.push(env.DB.prepare("UPDATE users SET active = ? WHERE id = ?").bind(body.active, id));
+  if (body.active === 0 || body.logout) st.push(env.DB.prepare("DELETE FROM sessions WHERE uid = ?").bind(id));
+  if (st.length) await env.DB.batch(st);
+  await alog(env, u, "user", `${t.name} <${t.email}> ·${body.active === 0 ? " deactivated" : body.active === 1 ? " activated" : ""}${body.logout ? " signed out" : ""}`);
+  return { ok: true };
+};
+H["GET /admin/export"] = async (req, env, body, url, [org]) => {
+  const u = await sup(req, env); if (!org) fail(400, "id");
+  const o = await env.DB.prepare("SELECT id,name,cfg,counter,created FROM orgs WHERE id = ?").bind(org).first(); if (!o) fail(404, "org");
+  const [ents, orders] = await Promise.all([env.DB.prepare("SELECT type,id,json FROM ent WHERE org = ? AND deleted = 0").bind(org).all(), env.DB.prepare("SELECT json FROM orders WHERE org = ? ORDER BY t").bind(org).all()]);
+  await alog(env, u, "export", o.name);
+  const S = { v: 1, cfg: JSON.parse(o.cfg), counter: o.counter, cats: [], ings: [], items: [], purchases: [], wastes: [], expenses: [], orders: orders.results.map(r => JSON.parse(r.json)) };
+  const map = { cat: "cats", ing: "ings", item: "items", purchase: "purchases", waste: "wastes", expense: "expenses" };
+  for (const r of ents.results) if (map[r.type]) S[map[r.type]].push(JSON.parse(r.json));
+  return S;
+};
+
+/* ---------- health + client error reports ---------- */
+H["GET /health"] = async (req, env) => { const t = Date.now(); await env.DB.prepare("SELECT 1").first(); return { ok: true, db_ms: Date.now() - t, version: "v5" }; };
+H["POST /client-error"] = async (req, env, body) => {
+  const ip = req.headers.get("CF-Connecting-IP") || "?";
+  console.error("client-error", JSON.stringify({ ip: ip.slice(0, 7) + "…", msg: str(body.msg, 300), src: str(body.src, 200), line: num(body.line, 0, 1e7), ua: str(req.headers.get("User-Agent"), 160), page: str(body.page, 40) }));
+  return { ok: true };
+};
+
+/* ---------- daily digest (cron) ---------- */
+const DG = {
+  en: { s: n => `${n} · yesterday at a glance`, rev: "Revenue", ord: "Orders", fc: "Food cost", ref: "Refunds", low: "Low stock", open: "Open Ghostdesk" },
+  fr: { s: n => `${n} · la journée d'hier`, rev: "Chiffre d'affaires", ord: "Commandes", fc: "Coût matière", ref: "Remboursements", low: "Stock bas", open: "Ouvrir Ghostdesk" },
+  ka: { s: n => `${n} · გუშინდელი დღე`, rev: "შემოსავალი", ord: "შეკვეთები", fc: "თვითღირებულება", ref: "დაბრუნებები", low: "მარაგი იწურება", open: "Ghostdesk-ის გახსნა" },
+};
+function digestMail(lang, name, rows) {
+  const m = DG[lang] || DG.en;
+  const html = `<!doctype html><html><body style="margin:0;background:#f4f3fa;padding:28px 12px;font-family:'Segoe UI',Helvetica,Arial,sans-serif"><table role="presentation" width="100%"><tr><td align="center"><table role="presentation" width="460" style="max-width:460px;width:100%;background:#fff;border-radius:16px;border:1px solid #e6e3f3">
+<tr><td style="padding:24px 26px 6px;font:700 15px/1.3 'Segoe UI',Arial;color:#16142a">Ghostdesk · ${esc2(name)}</td></tr>
+${rows.map(([k, v]) => `<tr><td style="padding:8px 26px;border-top:1px solid #f0eef8;font:400 14px/1.4 'Segoe UI',Arial;color:#3c3a52"><span style="float:right;font-weight:700;color:#16142a">${esc2(v)}</span>${esc2(k)}</td></tr>`).join("")}
+<tr><td style="padding:18px 26px 26px"><a href="https://midnightghost.shop/console/" style="display:inline-block;background:#5b4ce0;color:#fff;text-decoration:none;font:600 14px 'Segoe UI',Arial;padding:11px 18px;border-radius:10px">${m.open}</a></td></tr></table></td></tr></table></body></html>`;
+  return { subject: m.s(name), html, text: rows.map(([k, v]) => `${k}: ${v}`).join("\n") + "\n\nhttps://midnightghost.shop/console/" };
+}
+const esc2 = v => String(v).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+async function dailyDigest(env) {
+  const end = new Date(); end.setUTCHours(0, 0, 0, 0); const a = end.getTime() - DAY, b = end.getTime();
+  const orgs = (await env.DB.prepare("SELECT id,name,cfg FROM orgs").all()).results.map(o => ({ ...o, cfg: JSON.parse(o.cfg) })).filter(o => o.cfg.digest);
+  let sent = 0;
+  for (const o of orgs.slice(0, 80)) {
+    const own = await env.DB.prepare("SELECT email FROM users WHERE org = ? AND role = 'owner' AND active = 1").bind(o.id).first(); if (!own) continue;
+    const { results } = await env.DB.prepare("SELECT json FROM orders WHERE org = ? AND t >= ? AND t < ?").bind(o.id, a, b).all();
+    let rev = 0, cost = 0, n = 0, ref = 0; for (const r of results) { const x = JSON.parse(r.json); if (x.void) { ref++; continue; } n++; const f = 1 - (x.disc || 0) / 100; for (const [, q, p, c] of x.lines) { rev += q * p * f; cost += q * c; } }
+    const { G } = await loadIG(env, o.id), low = Object.values(G).filter(g => g.stock < g.min).length, cur = { EUR: "€", USD: "$", GEL: "₾" }[o.cfg.cur] || "";
+    const netRev = rev / (1 + (o.cfg.vat || 0) / 100), lang = o.cfg.lang || "en", m = DG[lang] || DG.en;
+    try { await sendMail(env, own.email, digestMail(lang, o.name, [[m.rev, o.cfg.cur === "GEL" ? `${r2(rev).toFixed(2)} ₾` : lang === "fr" ? `${r2(rev).toFixed(2).replace(".", ",")} ${cur}` : `${cur}${r2(rev).toFixed(2)}`], [m.ord, n], [m.fc, netRev ? `${(cost / netRev * 100).toFixed(1)}%` : "–"], [m.ref, ref], [m.low, low]])); sent++; } catch (e) { console.error("digest", o.id, e && e.message); }
+  }
+  for (const to of String(env.SUPERADMINS || "").split(",").map(x => x.trim()).filter(Boolean)) {
+    const c = await env.DB.prepare("SELECT (SELECT count(*) FROM orgs) AS orgs, (SELECT count(*) FROM orgs WHERE created >= ?1 AND created < ?2) AS newOrgs, (SELECT count(*) FROM orders WHERE t >= ?1 AND t < ?2) AS orders, (SELECT count(*) FROM ent WHERE org = '_sys' AND type = 'ticket' AND deleted = 0 AND json_extract(json,'$.status') = 'open') AS tickets").bind(a, b).first();
+    try { await sendMail(env, to, digestMail("en", "Platform", [["Restaurants", c.orgs], ["New yesterday", c.newOrgs], ["Orders yesterday", c.orders], ["Open support tickets", c.tickets], ["Owner digests sent", sent]])); } catch (e) { console.error("digest admin", e && e.message); }
+  }
+}
+
 /* ---------- router ---------- */
 function cors(req, env) {
   const o = req.headers.get("Origin") || "", ok = env.ORIGINS.split(",").includes(o);
   return { "Access-Control-Allow-Origin": ok ? o : "https://midnightghost.shop", "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Authorization,Content-Type", "Access-Control-Max-Age": "86400", "Vary": "Origin" };
 }
 export default {
-  async fetch(req, env) {
+  async scheduled(event, env, ctx) { ctx.waitUntil(dailyDigest(env)); },
+  async fetch(req, env, ctx) {
     const c = cors(req, env);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: c });
     if (["POST", "PUT", "PATCH"].includes(req.method) && !(req.headers.get("Content-Type") || "").startsWith("application/json")) return new Response(JSON.stringify({ error: "bad_json" }), { status: 415, headers: { ...c, "Content-Type": "application/json" } });
@@ -396,7 +594,7 @@ export default {
     try {
       let body = {};
       if (["POST", "PUT", "PATCH"].includes(req.method)) { const txt = await req.text(); if (txt.length > 6e6) fail(413, "too_big"); body = txt ? JSON.parse(txt) : {}; }
-      return json(await H[key](req, env, body, url, params));
+      return json(await H[key](req, env, body, url, params, ctx));
     } catch (e) {
       if (e instanceof HttpError) return json({ error: e.code }, e.status);
       if (e instanceof SyntaxError) return json({ error: "bad_json" }, 400);

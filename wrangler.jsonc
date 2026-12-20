@@ -3,6 +3,8 @@
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
+  "triggers": { "crons": ["0 6 * * *"] },
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
   "d1_databases": [
     { "binding": "DB", "database_name": "ghostdesk", "database_id": "0a1ea2b0-c510-445d-9a18-2333adf92e67" }
   ],
