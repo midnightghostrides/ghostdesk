@@ -1,0 +1,41 @@
+# Ghostdesk
+
+**A restaurant and fast-food system that runs on our servers.** Till, recipe costing, stock, purchases, waste, expenses and profit & loss in one place, for owners, managers and cashiers. Built and hosted by [Midnight Ghost Studio](https://midnightghost.shop).
+
+- Live demo, no sign-up: **https://midnightghost.shop/console/?demo** (switch between owner, manager and cashier)
+- Languages: English · Français · ქართული
+
+<p align="center"><img src="assets/dashboard.jpg" alt="Ghostdesk dashboard" width="100%"></p>
+<p align="center"><img src="assets/pos.jpg" alt="Ghostdesk point of sale" width="100%"></p>
+
+## What it gives a business
+
+| | |
+|---|---|
+| **Real food cost** | Every recipe is costed to the gram, waste included. Margin per dish and a suggested price for your target food-cost %. |
+| **Stock that counts itself** | Each sale deducts its ingredients. Purchases update the weighted-average cost; low items are flagged before you run out. |
+| **Keeps selling offline** | If the internet drops, the till keeps working. Sales wait on the device and sync when the connection is back, never twice. |
+| **Live on every screen** | Owner, manager and cashier see the same numbers within seconds, on phone, tablet or laptop. |
+| **No passwords to leak** | Everyone signs in with a one-time code sent by email. Each role sees only what it needs: cashiers never see profit. |
+| **P&L without spreadsheets** | Revenue, VAT, cost of goods, expenses and net profit by day, week or month, plus menu engineering and a weekday × hour heatmap. |
+
+## Server
+
+This repository is the API behind the app: a **Cloudflare Worker** with a **D1** (SQLite) database in Western Europe.
+
+- Sign-in: 6-digit email code (10 min, single use, 5 tries), sent with Resend; 30-day bearer sessions stored hashed; per-IP and per-email rate limits.
+- Roles: owner (everything), manager (no expenses, team or settings), cashier (till only, last 36 h of orders).
+- Stock, cost and order prices are computed on the server, so a till cannot change a price.
+- Offline sales carry a client id; the server stores each one once.
+- Clients pick up changes from `/changes?since=` every 8 s.
+- The app itself (single HTML file + service worker) lives in [midnight-ghost/console](https://github.com/midnightghostrides/midnight-ghost/tree/main/console).
+
+### Run it
+
+```
+npx wrangler d1 execute ghostdesk --remote --file=schema.sql
+npx wrangler secret put RESEND_KEY
+npx wrangler deploy
+```
+
+© Midnight Ghost Studio. All rights reserved.
