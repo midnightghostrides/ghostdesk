@@ -2,9 +2,9 @@
 // Accounts (owner / manager / cashier) that sign in with an emailed one-time code, one restaurant per owner, server-side stock and cost logic.
 const DAY = 864e5;
 const ROLES = ["owner", "manager", "cashier"];
-const TYPES = { item: ["owner", "manager"], ing: ["owner", "manager"], cat: ["owner", "manager"], expense: ["owner"], purchase: ["owner", "manager"], waste: ["owner", "manager"] };
+const TYPES = { item: ["owner", "manager"], ing: ["owner", "manager"], cat: ["owner", "manager"], expense: ["owner"] };
 const CASHIER_TYPES = ["item", "ing", "cat"];
-const MANAGER_HIDDEN = ["expense"];
+const MANAGER_HIDDEN = ["expense", "log"];
 
 class HttpError extends Error { constructor(status, code) { super(code); this.status = status; this.code = code; } }
 const fail = (status, code) => { throw new HttpError(status, code); };
@@ -56,10 +56,38 @@ async function entsByIds(env, org, type, ids) {
   const { results } = await env.DB.prepare("SELECT type,id,json,deleted FROM ent WHERE org = ?1 AND type = ?2 AND id IN (SELECT value FROM json_each(?3))").bind(org, type, JSON.stringify(ids)).all();
   return results.map(r => ({ type: r.type, id: r.id, json: JSON.parse(r.json), deleted: r.deleted }));
 }
-function sanitizeEnt(type, j) {
-  if (!j || typeof j !== "object") fail(400, "bad_json");
-  const s = JSON.stringify(j); if (s.length > 20000) fail(413, "too_big");
-  return j;
+const ID = /^[\w-]{1,40}$/, DATE = /^\d{4}-\d{2}-\d{2}$/;
+const idOk = v => typeof v === "string" && ID.test(v);
+const names = n => { n = n && typeof n === "object" ? n : {}; const o = { ka: str(n.ka, 80), en: str(n.en, 80), fr: str(n.fr, 80) }; o.en ||= o.fr || o.ka; o.ka ||= o.en; o.fr ||= o.en; return o; };
+const EXP_CATS = ["e_rent", "e_salary", "e_util", "e_mkt", "e_soft", "e_other"], REASONS = ["r_spoil", "r_drop", "r_expired", "r_staff", "r_other", "variance"];
+// every stored entity is rebuilt field by field: nothing unknown or malformed reaches other users' screens
+function clean(type, j) {
+  if (!j || typeof j !== "object" || Array.isArray(j)) fail(400, "bad_json");
+  if (JSON.stringify(j).length > 20000) fail(413, "too_big");
+  const id = idOk(j.id) ? j.id : null;
+  switch (type) {
+    case "ing": return { id, name: names(j.name), unit: ["kg", "l", "pcs"].includes(j.unit) ? j.unit : "kg", cost: num(j.cost, 0, 1e6) ?? 0, waste: num(j.waste, 0, 90) ?? 0, stock: num(j.stock, -1e7, 1e7) ?? 0, min: num(j.min, 0, 1e7) ?? 0, sup: str(j.sup, 80) };
+    case "item": return { id, cat: idOk(j.cat) ? j.cat : "", em: "", name: names(j.name), price: num(j.price, 0, 1e6) ?? 0, pack: num(j.pack, 0, 1e4) ?? 0, active: j.active !== false,
+      recipe: (Array.isArray(j.recipe) ? j.recipe : []).slice(0, 60).map(l => l && idOk(l.item) ? { item: l.item, qty: num(l.qty, 0, 1e5) ?? 0 } : l && idOk(l.ing) ? { ing: l.ing, qty: num(l.qty, 0, 1e5) ?? 0 } : null).filter(Boolean) };
+    case "cat": return { id, em: "", name: names(j.name) };
+    case "expense": return { id, name: str(j.name, 80), cat: EXP_CATS.includes(j.cat) ? j.cat : "e_other", amount: num(j.amount, 0, 1e9) ?? 0, period: j.period === "once" ? "once" : "monthly", date: DATE.test(j.date) ? j.date : new Date().toISOString().slice(0, 10) };
+    case "purchase": return { id, date: DATE.test(j.date) ? j.date : new Date().toISOString().slice(0, 10), sup: str(j.sup, 80), inv: str(j.inv, 60),
+      lines: (Array.isArray(j.lines) ? j.lines : []).slice(0, 80).map(l => l && idOk(l.ing) ? { ing: l.ing, qty: num(l.qty, 0, 1e6) ?? 0, total: num(l.total, 0, 1e9) ?? 0 } : null).filter(Boolean) };
+    case "waste": return { id, date: DATE.test(j.date) ? j.date : new Date().toISOString().slice(0, 10), ing: idOk(j.ing) ? j.ing : "", qty: num(j.qty, 0, 1e6) ?? 0, reason: REASONS.includes(j.reason) ? j.reason : "r_other", cost: num(j.cost, 0, 1e9) ?? 0 };
+  }
+  fail(400, "type");
+}
+const OTYPES = ["here", "away", "deliv"], OST = ["new", "prep", "ready", "done"];
+function cleanOrder(o) {
+  if (!o || typeof o !== "object" || !Number.isInteger(o.id) || !Number.isFinite(o.t) || !Array.isArray(o.lines)) return null;
+  const lines = o.lines.slice(0, 60).filter(l => Array.isArray(l) && idOk(l[0])).map(([id, q, p, c]) => [id, num(q, 0, 999) ?? 0, num(p, 0, 1e6) ?? 0, num(c, 0, 1e6) ?? 0]);
+  const x = { id: o.id, t: Math.round(o.t), pay: o.pay === "cash" ? "cash" : "card", disc: num(o.disc, 0, 50) ?? 0, lines, by: str(o.by, 80), type: OTYPES.includes(o.type) ? o.type : "here", st: "done" };
+  if (o.void && typeof o.void === "object") x.void = { by: str(o.void.by, 80), t: num(o.void.t, 0, 1e14) ?? 0, reason: str(o.void.reason, 120) };
+  return x;
+}
+async function log(env, u, act, detail) {
+  const now = Date.now(), e = { id: "l" + rid(6), t: now, by: u.name, role: u.role, act: str(act, 40), d: str(detail, 200) };
+  await env.DB.prepare("INSERT INTO ent(org,type,id,json,updated) VALUES(?,?,?,?,?)").bind(u.org, "log", e.id, JSON.stringify(e), now).run();
 }
 
 /* ---------- handlers ---------- */
@@ -146,10 +174,11 @@ H["POST /auth/verify"] = async (req, env, body) => {
   }
   const u = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first();
   if (!u || !u.active) fail(401, "bad_code");
-  await env.DB.prepare("DELETE FROM sessions WHERE uid = ? AND exp < ?").bind(u.id, now).run();
+  await env.DB.prepare("DELETE FROM sessions WHERE uid = ?1 AND (exp < ?2 OR tok NOT IN (SELECT tok FROM sessions WHERE uid = ?1 ORDER BY exp DESC LIMIT 9))").bind(u.id, now).run();
   return { token: await newSession(env, u.id), user: pubUser(u) };
 };
 H["POST /auth/logout"] = async (req, env) => { const u = await auth(req, env); await env.DB.prepare("DELETE FROM sessions WHERE tok = ?").bind(u.tokHash).run(); return { ok: true }; };
+H["POST /auth/logout-all"] = async (req, env) => { const u = await auth(req, env); await env.DB.prepare("DELETE FROM sessions WHERE uid = ?").bind(u.id).run(); return { ok: true }; };
 H["GET /me"] = async (req, env) => { const u = await auth(req, env); const o = await orgOf(env, u.org); return { user: pubUser(u), org: { id: o.id, name: o.name } }; };
 
 function orderFloor(u, from) { const min = u.role === "cashier" ? Date.now() - 36 * 3600e3 : Date.now() - 400 * DAY; return Math.max(min, Number(from) || 0); }
@@ -177,8 +206,9 @@ H["GET /changes"] = async (req, env, body, url) => {
 H["POST /orders"] = async (req, env, body) => {
   const u = await auth(req, env);
   const pay = body.pay === "cash" ? "cash" : body.pay === "card" ? "card" : fail(400, "pay");
-  const disc = num(body.disc, 0, 50) ?? 0;
-  if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 60) fail(400, "lines");
+  const disc = num(body.disc, 0, u.role === "cashier" ? 15 : 50) ?? 0;
+  if (!Array.isArray(body.lines) || !body.lines.length || body.lines.length > 60 || !body.lines.every(l => Array.isArray(l) && idOk(l[0]))) fail(400, "lines");
+  const type = OTYPES.includes(body.type) ? body.type : "here", table = str(body.table, 12), note = str(body.note, 160);
   const cid = typeof body.cid === "string" && /^[\w-]{6,40}$/.test(body.cid) ? body.cid : null;
   if (cid) { const ex = await env.DB.prepare("SELECT json FROM orders WHERE org = ? AND cid = ?").bind(u.org, cid).first(); if (ex) { const o = JSON.parse(ex.json); return { order: o, dup: true, changes: { ents: [], orders: [o] } }; } }
   const { I, G } = await loadIG(env, u.org);
@@ -190,7 +220,7 @@ H["POST /orders"] = async (req, env, body) => {
   }
   const now = Date.now(), ct = Number(body.t), t = Number.isFinite(ct) && ct > now - 7 * DAY && ct < now + 5 * 60e3 ? Math.round(ct) : now;
   const c = await env.DB.prepare("UPDATE orgs SET counter = counter + 1 WHERE id = ? RETURNING counter - 1 AS n").bind(u.org).first();
-  const order = { id: c.n, t, pay, disc, lines, by: u.name, ...(cid ? { cid } : {}), ...(t < now - 60e3 ? { offline: 1 } : {}) };
+  const order = { id: c.n, t, pay, disc, lines, by: u.name, type, st: "new", ...(table ? { table } : {}), ...(note ? { note } : {}), ...(cid ? { cid } : {}), ...(t < now - 60e3 ? { offline: 1 } : {}) };
   try { await env.DB.batch([
     env.DB.prepare("INSERT INTO orders(org,id,t,json,created,cid) VALUES(?,?,?,?,?,?)").bind(u.org, order.id, t, JSON.stringify(order), now, cid),
     env.DB.prepare("UPDATE ent SET json = json_set(json, '$.stock', round(json_extract(json, '$.stock') - d.v, 3)), updated = ?1 FROM (SELECT key AS k, value AS v FROM json_each(?2)) AS d WHERE ent.org = ?3 AND ent.type = 'ing' AND ent.id = d.k").bind(now, JSON.stringify(dec), u.org),
@@ -201,12 +231,38 @@ H["POST /orders"] = async (req, env, body) => {
   return { order, changes: { ents: await entsByIds(env, u.org, "ing", Object.keys(dec)), orders: [order] }, counter: c.n + 1 };
 };
 
+// kitchen status: new -> prep -> ready -> done. "created" doubles as the change marker that /changes reads.
+H["POST /orders/status"] = async (req, env, body, url, [id]) => {
+  const u = await auth(req, env), st = OST.includes(body.st) ? body.st : fail(400, "fields"), n = Number(id);
+  if (!Number.isInteger(n)) fail(400, "id");
+  const row = await env.DB.prepare("UPDATE orders SET json = json_set(json, '$.st', ?1), created = ?2 WHERE org = ?3 AND id = ?4 RETURNING json").bind(st, Date.now(), u.org, n).first();
+  if (!row) fail(404, "order");
+  const o = JSON.parse(row.json); return { changes: { ents: [], orders: [o] } };
+};
+// void / refund: owner or manager, with a reason; ingredients go back to stock; the sale stays in history, marked void
+H["POST /orders/void"] = async (req, env, body, url, [id]) => {
+  const u = await auth(req, env); need(u, ["owner", "manager"]);
+  const n = Number(id), reason = str(body.reason, 120); if (!Number.isInteger(n) || !reason) fail(400, "fields");
+  const row = await env.DB.prepare("SELECT json FROM orders WHERE org = ? AND id = ?").bind(u.org, n).first(); if (!row) fail(404, "order");
+  const o = JSON.parse(row.json); if (o.void) fail(409, "already");
+  const { I, G } = await loadIG(env, u.org), back = {};
+  for (const [iid, q] of o.lines) needs(I[iid], I, G, q, back);
+  const now = Date.now(); o.void = { by: u.name, t: now, reason }; o.st = "done";
+  await env.DB.batch([
+    env.DB.prepare("UPDATE orders SET json = ?1, created = ?2 WHERE org = ?3 AND id = ?4").bind(JSON.stringify(o), now, u.org, n),
+    env.DB.prepare("UPDATE ent SET json = json_set(json, '$.stock', round(json_extract(json, '$.stock') + d.v, 3)), updated = ?1 FROM (SELECT key AS k, value AS v FROM json_each(?2)) AS d WHERE ent.org = ?3 AND ent.type = 'ing' AND ent.id = d.k").bind(now, JSON.stringify(back), u.org),
+  ]);
+  const total = r2(o.lines.reduce((a, l) => a + l[1] * l[2], 0) * (1 - (o.disc || 0) / 100));
+  await log(env, u, "void", `#${n} · ${total} · ${reason}`);
+  return { changes: { ents: await entsByIds(env, u.org, "ing", Object.keys(back)), orders: [o] } };
+};
+
 H["PUT /ent"] = async (req, env, body, url, [type, id]) => {
   const u = await auth(req, env); if (!TYPES[type]) fail(404, "type"); need(u, TYPES[type]);
   if (!/^[\w-]{1,40}$/.test(id || "")) fail(400, "id");
-  const j = sanitizeEnt(type, body.json); j.id = id; const now = Date.now();
-  if (type === "ing") { j.stock = num(j.stock) ?? 0; j.cost = num(j.cost, 0) ?? 0; j.waste = num(j.waste, 0, 90) ?? 0; j.min = num(j.min, 0) ?? 0; }
-  if (type === "item") { j.price = num(j.price, 0, 1e6) ?? 0; if (!Array.isArray(j.recipe)) j.recipe = []; }
+  const j = clean(type, body.json); j.id = id; const now = Date.now();
+  if (type === "item") { const old = await env.DB.prepare("SELECT json FROM ent WHERE org = ? AND type = 'item' AND id = ? AND deleted = 0").bind(u.org, id).first();
+    if (!old) await log(env, u, "item_new", `${j.name.en} · ${j.price}`); else { const p = JSON.parse(old.json).price; if (p !== j.price) await log(env, u, "price", `${j.name.en} · ${p} → ${j.price}`); } }
   await env.DB.prepare(`INSERT INTO ent(org,type,id,json,updated,deleted) VALUES(?1,?2,?3,?4,?5,0)
     ON CONFLICT(org,type,id) DO UPDATE SET json = CASE WHEN excluded.type = 'ing' AND ent.deleted = 0 THEN json_set(excluded.json, '$.stock', json_extract(ent.json, '$.stock')) ELSE excluded.json END, updated = excluded.updated, deleted = 0`)
     .bind(u.org, type, id, JSON.stringify(j), now).run();
@@ -214,12 +270,14 @@ H["PUT /ent"] = async (req, env, body, url, [type, id]) => {
 };
 H["DELETE /ent"] = async (req, env, body, url, [type, id]) => {
   const u = await auth(req, env); if (!TYPES[type]) fail(404, "type"); need(u, TYPES[type]);
+  const old = await env.DB.prepare("SELECT json FROM ent WHERE org = ? AND type = ? AND id = ? AND deleted = 0").bind(u.org, type, id).first(); if (!old) fail(404, "ent");
   await env.DB.prepare("UPDATE ent SET deleted = 1, updated = ? WHERE org = ? AND type = ? AND id = ?").bind(Date.now(), u.org, type, id).run();
+  const oj = JSON.parse(old.json); await log(env, u, "delete", `${type} · ${oj.name?.en || oj.name || id}`);
   return { changes: { ents: [{ type, id, deleted: 1 }] } };
 };
 H["POST /purchases"] = async (req, env, body) => {
   const u = await auth(req, env); need(u, TYPES.purchase);
-  const lines = (Array.isArray(body.lines) ? body.lines : []).map(l => ({ ing: str(l.ing, 40), qty: num(l.qty, 0, 1e6), total: num(l.total, 0, 1e9) })).filter(l => l.ing && l.qty > 0 && l.total > 0).slice(0, 80);
+  const lines = (Array.isArray(body.lines) ? body.lines : []).filter(l => l && idOk(l.ing)).map(l => ({ ing: l.ing, qty: num(l.qty, 0, 1e6), total: num(l.total, 0, 1e9) })).filter(l => l.ing && l.qty > 0 && l.total > 0).slice(0, 80);
   if (!lines.length) fail(400, "lines");
   const now = Date.now(), p = { id: "p" + rid(5), date: /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : new Date().toISOString().slice(0, 10), sup: str(body.sup, 80), inv: str(body.inv, 60), lines };
   await env.DB.batch([
@@ -259,23 +317,25 @@ H["PUT /cfg"] = async (req, env, body) => {
   const u = await auth(req, env); need(u, ["owner"]);
   const c = body.cfg || {}, cfg = { name: str(c.name, 80) || "Ghostdesk", cur: ["GEL", "EUR", "USD"].includes(c.cur) ? c.cur : "GEL", vat: num(c.vat, 0, 40) ?? 18, target: num(c.target, 5, 80) ?? 33 };
   await env.DB.prepare("UPDATE orgs SET cfg = ?, name = ?, updated = ? WHERE id = ?").bind(JSON.stringify(cfg), cfg.name, Date.now(), u.org).run();
+  await log(env, u, "settings", `${cfg.name} · ${cfg.cur} · VAT ${cfg.vat}% · target ${cfg.target}%`);
   return { cfg };
 };
 H["POST /import"] = async (req, env, body) => {
   const u = await auth(req, env); need(u, ["owner"]);
   const now = Date.now(), ents = [];
-  const add = (type, arr) => (Array.isArray(arr) ? arr : []).slice(0, 5000).forEach(j => { if (j && /^[\w-]{1,40}$/.test(String(j.id))) ents.push({ type, id: String(j.id), json: j }); });
+  const add = (type, arr) => (Array.isArray(arr) ? arr : []).slice(0, 5000).forEach(j => { if (j && idOk(j.id)) ents.push({ type, id: j.id, json: clean(type, j) }); });
   add("cat", body.cats); add("ing", body.ings); add("item", body.items); add("purchase", body.purchases); add("waste", body.wastes); add("expense", body.expenses);
   if (JSON.stringify(ents).length > 4e6) fail(413, "too_big");
   const st = [env.DB.prepare("DELETE FROM ent WHERE org = ?").bind(u.org), env.DB.prepare("DELETE FROM orders WHERE org = ?").bind(u.org)];
   if (ents.length) st.push(env.DB.prepare("INSERT INTO ent(org,type,id,json,updated) SELECT ?1, json_extract(value,'$.type'), json_extract(value,'$.id'), json(json_extract(value,'$.json')), ?2 FROM json_each(?3)").bind(u.org, now, JSON.stringify(ents)));
   if (body.cfg) { const c = body.cfg; st.push(env.DB.prepare("UPDATE orgs SET cfg = ?, name = ?, counter = ?, updated = ? WHERE id = ?").bind(JSON.stringify({ name: str(c.name, 80) || "Ghostdesk", cur: ["GEL", "EUR", "USD"].includes(c.cur) ? c.cur : "GEL", vat: num(c.vat, 0, 40) ?? 18, target: num(c.target, 5, 80) ?? 33 }), str(c.name, 80) || "Ghostdesk", Math.max(1001, num(body.counter, 1001) || 1001), now, u.org)); }
   await env.DB.batch(st);
+  await log(env, u, "import", `${ents.length} records`);
   return { ok: true, ents: ents.length };
 };
 H["POST /import/orders"] = async (req, env, body) => {
   const u = await auth(req, env); need(u, ["owner"]);
-  const list = (Array.isArray(body.orders) ? body.orders : []).filter(o => o && Number.isInteger(o.id) && Number.isFinite(o.t) && Array.isArray(o.lines)).slice(0, 3000);
+  const list = (Array.isArray(body.orders) ? body.orders : []).slice(0, 3000).map(cleanOrder).filter(Boolean);
   if (!list.length) return { ok: true, n: 0 };
   const now = Date.now(), max = Math.max(...list.map(o => o.id));
   await env.DB.batch([
@@ -297,20 +357,23 @@ H["POST /users"] = async (req, env, body) => {
   if (await env.DB.prepare("SELECT 1 FROM users WHERE email = ?").bind(email).first()) fail(409, "email_taken");
   const id = "u" + rid(8);
   await env.DB.prepare("INSERT INTO users(id,org,email,name,role,hash,salt,created) VALUES(?,?,?,?,?,'','',?)").bind(id, u.org, email, name, role, Date.now()).run();
+  await log(env, u, "user_add", `${name} · ${role}`);
   return { user: { id, email, name, role, active: 1 } };
 };
 H["PATCH /users"] = async (req, env, body, url, [id]) => {
   const u = await auth(req, env); need(u, ["owner"]); if (id === u.id) fail(400, "self");
-  const t = await env.DB.prepare("SELECT id FROM users WHERE id = ? AND org = ?").bind(id, u.org).first(); if (!t) fail(404, "user");
+  const t = await env.DB.prepare("SELECT id,name FROM users WHERE id = ? AND org = ?").bind(id, u.org).first(); if (!t) fail(404, "user");
   const st = [];
   if (body.role && ["manager", "cashier"].includes(body.role)) st.push(env.DB.prepare("UPDATE users SET role = ? WHERE id = ?").bind(body.role, id));
   if (body.active === 0 || body.active === 1) { st.push(env.DB.prepare("UPDATE users SET active = ? WHERE id = ?").bind(body.active, id)); if (!body.active) st.push(env.DB.prepare("DELETE FROM sessions WHERE uid = ?").bind(id)); }
-  if (st.length) await env.DB.batch(st);
+  if (st.length) { await env.DB.batch(st); await log(env, u, "user_edit", `${t.name} · ${body.role || ""}${body.active === 0 ? " off" : body.active === 1 ? " on" : ""}`); }
   return { ok: true };
 };
 H["DELETE /users"] = async (req, env, body, url, [id]) => {
   const u = await auth(req, env); need(u, ["owner"]); if (id === u.id) fail(400, "self");
+  const t = await env.DB.prepare("SELECT name FROM users WHERE id = ? AND org = ?").bind(id, u.org).first(); if (!t) fail(404, "user");
   await env.DB.batch([env.DB.prepare("DELETE FROM sessions WHERE uid = ?").bind(id), env.DB.prepare("DELETE FROM users WHERE id = ? AND org = ?").bind(id, u.org)]);
+  await log(env, u, "user_del", t.name);
   return { ok: true };
 };
 
@@ -323,11 +386,12 @@ export default {
   async fetch(req, env) {
     const c = cors(req, env);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: c });
+    if (["POST", "PUT", "PATCH"].includes(req.method) && !(req.headers.get("Content-Type") || "").startsWith("application/json")) return new Response(JSON.stringify({ error: "bad_json" }), { status: 415, headers: { ...c, "Content-Type": "application/json" } });
     const url = new URL(req.url);
     const parts = url.pathname.replace(/^\/+|\/+$/g, "").split("/");
     let key = `${req.method} /${parts.join("/")}`, params = [];
     if (!H[key]) { for (let n = parts.length - 1; n >= 1; n--) { const k = `${req.method} /${parts.slice(0, n).join("/")}`; if (H[k]) { key = k; params = parts.slice(n); break; } } }
-    const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { ...c, "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } });
+    const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { ...c, "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Strict-Transport-Security": "max-age=31536000; includeSubDomains", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'" } });
     if (!H[key]) return json({ error: "not_found" }, 404);
     try {
       let body = {};

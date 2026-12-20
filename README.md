@@ -3,7 +3,7 @@
 **A restaurant and fast-food system that runs on our servers.** Till, recipe costing, stock, purchases, waste, expenses and profit & loss in one place, for owners, managers and cashiers. Built and hosted by [Midnight Ghost Studio](https://midnightghost.shop).
 
 - Live demo, no sign-up: **https://midnightghost.shop/console/?demo** (switch between owner, manager and cashier)
-- Languages: English · Français · ქართული
+- Languages: English (default) · Français · ქართული
 
 <p align="center"><img src="assets/dashboard.jpg" alt="Ghostdesk dashboard" width="100%"></p>
 <p align="center"><img src="assets/pos.jpg" alt="Ghostdesk point of sale" width="100%"></p>
@@ -17,12 +17,17 @@
 | **Keeps selling offline** | If the internet drops, the till keeps working. Sales wait on the device and sync when the connection is back, never twice. |
 | **Live on every screen** | Owner, manager and cashier see the same numbers within seconds, on phone, tablet or laptop. |
 | **No passwords to leak** | Everyone signs in with a one-time code sent by email. Each role sees only what it needs: cashiers never see profit. |
+| **Kitchen display** | Tickets arrive from the till in seconds with order type, table and notes; the kitchen moves them New → Preparing → Ready → Served, with a sound for new tickets. |
+| **Refunds with a trail** | Owners and managers refund with a reason; the sale stays in history marked as refunded, leaves the reports, and its ingredients go back to stock. Every refund, price change, team change and settings change lands in the activity log. |
+| **End of day in one click** | Z-report with orders, VAT, card and cash, dine-in / takeaway / delivery, discounts and refunds. |
 | **P&L without spreadsheets** | Revenue, VAT, cost of goods, expenses and net profit by day, week or month, plus menu engineering and a weekday × hour heatmap. |
 
 ## Server
 
 This repository is the API behind the app: a **Cloudflare Worker** with a **D1** (SQLite) database in Western Europe.
 
+- Every stored record is rebuilt field by field on the server (and again in the app), so malformed or hostile data never reaches another user's screen. The app runs under a strict Content-Security-Policy (no inline scripts).
+- Security headers on every API response (HSTS, CSP, no framing); JSON-only writes; cashier discounts capped at 15%; "sign out on all devices".
 - Sign-in: 6-digit email code (10 min, single use, 5 tries), sent with Resend; 30-day bearer sessions stored hashed; per-IP and per-email rate limits.
 - Roles: owner (everything), manager (no expenses, team or settings), cashier (till only, last 36 h of orders).
 - Stock, cost and order prices are computed on the server, so a till cannot change a price.
